@@ -1,0 +1,719 @@
+use super::*;
+use anyhow::Result;
+use russh::{
+    Channel, ChannelId,
+    keys::{Algorithm, PrivateKey},
+    server::{self, Auth, Msg, Session as Peer},
+};
+use russh_sftp::protocol::{File, FileAttributes, Handle, Name, SftpHandle, Status, StatusCode};
+use std::sync::Arc;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+#[derive(Default)]
+struct Files(bool);
+impl russh_sftp::server::Handler for Files {
+    type Error = StatusCode;
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+    async fn realpath(&mut self, id: u32, _: String) -> Result<Name, StatusCode> {
+        Ok(Name {
+            id,
+            files: vec![File::dummy("/demo")],
+        })
+    }
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
+        self.0 = false;
+        Ok(Handle {
+            id,
+            handle: path.into(),
+        })
+    }
+    async fn readdir(&mut self, id: u32, _: SftpHandle) -> Result<Name, StatusCode> {
+        if self.0 {
+            return Err(StatusCode::Eof);
+        }
+        self.0 = true;
+        Ok(Name {
+            id,
+            files: vec![File::new("README.md", FileAttributes::default())],
+        })
+    }
+    async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        })
+    }
+}
+#[derive(Default)]
+struct Server(
+    std::collections::HashMap<ChannelId, Channel<Msg>>,
+    Option<ChannelId>,
+);
+impl server::Handler for Server {
+    type Error = anyhow::Error;
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        cert: &russh::keys::Certificate,
+    ) -> Result<Auth> {
+        assert_eq!(user, "cert-user");
+        assert_eq!(cert.valid_principals(), &["cert-user"]);
+        cert.verify_signature()?;
+        Ok(Auth::Accept)
+    }
+    async fn auth_password(&mut self, u: &str, p: &str) -> Result<Auth> {
+        assert_eq!((u, p), ("tester", "dummy"));
+        Ok(Auth::Accept)
+    }
+    async fn channel_open_session(
+        &mut self,
+        ch: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut Peer,
+    ) -> Result<()> {
+        self.0.insert(ch.id(), ch);
+        reply.accept().await;
+        Ok(())
+    }
+    async fn subsystem_request(&mut self, id: ChannelId, name: &str, s: &mut Peer) -> Result<()> {
+        assert_eq!(name, "sftp");
+        s.channel_success(id)?;
+        let stream = self.0.remove(&id).unwrap().into_stream();
+        tokio::spawn(async move {
+            russh_sftp::server::run(stream, Files::default()).await;
+        });
+        Ok(())
+    }
+    async fn shell_request(&mut self, id: ChannelId, s: &mut Peer) -> Result<()> {
+        s.channel_success(id)?;
+        self.1 = Some(id);
+        s.data(id, b"test@demo:~$ ".to_vec())?;
+        Ok(())
+    }
+    async fn data(&mut self, id: ChannelId, data: &[u8], s: &mut Peer) -> Result<()> {
+        if self.0.contains_key(&id) {
+            assert_eq!(self.1, Some(id));
+            if data == b"pwd\r" {
+                s.data(id, b"pwd\r\n/working-dir\r\ntest@demo:~$ ".to_vec())?;
+            } else {
+                s.data(id, data.to_vec())?;
+            }
+        }
+        Ok(())
+    }
+    async fn exec_request(&mut self, id: ChannelId, cmd: &[u8], s: &mut Peer) -> Result<()> {
+        s.channel_success(id)?;
+        if cmd == b"pwd" {
+            panic!("model command used a separate exec channel")
+        } else if String::from_utf8_lossy(cmd).contains("du -skx") {
+            s.data(id, b"128\t.\n0\n512\n".to_vec())?
+        } else {
+            s.data(id, b"1 2 3 4 11 7 8 9 80 35".to_vec())?
+        }
+        s.exit_status_request(id, 0)?;
+        s.eof(id)?;
+        s.close(id)?;
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn ssh_sftp_and_assistant() -> Result<()> {
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let mut h = Host::default();
+    h.addr = "127.0.0.1".into();
+    h.user = "tester".into();
+    h.password = "dummy".into();
+    h.port = tcp.local_addr()?.port();
+    let config = server::Config {
+        keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?],
+        ..Default::default()
+    };
+    tokio::spawn(async move {
+        let (socket, _) = tcp.accept().await.unwrap();
+        server::run_stream(Arc::new(config), socket, Server::default())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    });
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let mut model = Model::default();
+    model.url = format!("http://{}/v1", http.local_addr()?);
+    model.name = "test".into();
+    let mock = tokio::spawn(async move {
+        for result in [r#"{"command":"pwd"}"#, "done"] {
+            let (mut socket, _) = http.accept().await.unwrap();
+            let mut buf = [0; 8192];
+            let n = socket.read(&mut buf).await.unwrap();
+            let body = String::from_utf8_lossy(&buf[..n]);
+            assert!(body.starts_with("POST /v1/chat/completions"));
+            if result == "done" {
+                assert!(body.contains("/working-dir"))
+            }
+            let res = serde_json::json!({"choices":[{"message":{"content":result}}]}).to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{res}",
+                        res.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let mut conn = Connection::new(h.clone());
+    let mut flags: u16 = 0;
+    let mut term = Terminal::default();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while let Some(e) = conn.events.recv().await {
+            match e {
+                Message::Trust(fp, reply) => {
+                    assert!(fp.starts_with("SHA256:"));
+                    reply.send(true).unwrap();
+                    flags |= 1;
+                }
+                Message::Ready => {
+                    conn.send
+                        .send(Request::Data(b"hello\r\ntest@demo:~$ ".to_vec()))
+                        .unwrap();
+                    conn.send
+                        .send(Request::Files(Job::List(".".into(), false)))
+                        .unwrap();
+                    conn.send.send(Request::Usage("/demo".into())).unwrap();
+                    conn.send.send(Request::Suggest("~/".into(), true)).unwrap();
+                    conn.send
+                        .send(Request::Ask(model.clone(), "test prompt".into()))
+                        .unwrap();
+                }
+                Message::Output(v) => {
+                    term.output(&v);
+                    if String::from_utf8_lossy(&v).contains("/working-dir") {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        term.tick();
+                        flags |= 32;
+                    }
+                    if v.windows(5).any(|s| s == b"hello") {
+                        flags |= 2;
+                    }
+                }
+                Message::Stats(s) => {
+                    assert_eq!(s.ram, 80.);
+                    flags |= 4;
+                }
+                Message::Files(Change::Listed(d, _)) => {
+                    assert_eq!(d.entries[0].name, "README.md");
+                    flags |= 8;
+                }
+                Message::Usage(path, Some(usage)) => {
+                    assert_eq!(path, "/demo");
+                    assert_eq!(usage.bytes * 4, usage.total);
+                    flags |= 128;
+                }
+                Message::Candidates(dir, true, entries) => {
+                    assert_eq!(dir, "~/");
+                    assert_eq!(entries[0].name, "README.md");
+                    flags |= 256;
+                }
+                Message::Proposal(cmd, auto, reply) => {
+                    assert!(!auto);
+                    assert_eq!(cmd.command, "pwd");
+                    term.busy = true;
+                    term.propose("所在目录", cmd, auto, reply);
+                    assert!(term.awaiting());
+                    click_execute(&mut term, &conn.send);
+                    assert!(!term.awaiting(), "one inline click must finish approval");
+                    flags |= 16;
+                }
+                Message::Answer(a) => {
+                    assert_eq!(a, "done");
+                    flags |= 64;
+                }
+                Message::Error(e) | Message::End(e) => panic!("{e}"),
+                _ => {}
+            }
+            if flags == 511 {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("observed events mask: {flags}"));
+    assert_eq!(flags, 511);
+    mock.await?;
+    // Lock while the authenticated SSH connection is live. The remote peer accepts only one connection.
+    let dir = tempfile::tempdir()?;
+    let mut app = App::new(dir.path().join("vault.json"));
+    assert!(app.hide_files);
+    let v = app.vault.as_mut().unwrap();
+    let mut cfg = v.config.clone();
+    cfg.hosts.push(h);
+    v.save(cfg, Some("example"))?;
+    app.sess.conn = Some(conn);
+    app.sess.host = Some(0);
+    app.sess.ready = true;
+    app.sess.term.output(b"retained\r\n");
+    app.dialog = Some(Dialog::Document(Document::Text {
+        path: "/test".into(),
+        text: "unsaved".into(),
+        original: "old".into(),
+        discard: false,
+    }));
+    app.request(Request::Data(b"during-lock".to_vec()));
+    app.lock(&Context::default());
+    assert!(app.vault.is_none());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            app.pump();
+            if app.sess.term.context(1000).contains("during-lock") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    app.vault = Vault::load(&app.store, Some("example"))?;
+    assert!(app.sess.ready && app.sess.term.context(1000).contains("retained"));
+    assert!(
+        matches!(app.dialog,Some(Dialog::Document(Document::Text{ref text,..})) if text=="unsaved")
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_and_lock_render() -> Result<()> {
+    fn collect(shape: &eframe::egui::epaint::Shape, out: &mut String) {
+        match shape {
+            Shape::Text(t) => out.push_str(&t.galley.job.text),
+            Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect(s, out)
+                }
+            }
+            _ => {}
+        }
+    }
+    let path = tempfile::tempdir()?;
+    let mut app = App::new(path.path().join("config"));
+    let ctx = Context::default();
+    theme(&ctx);
+    let render = |app: &mut App| {
+        let mut labels = String::new();
+        for _ in 0..4 {
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1320., 820.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    if app.vault.is_some() {
+                        app.panels(ui);
+                        app.modal(ui.ctx())
+                    } else {
+                        app.unlock_ui(ui)
+                    }
+                },
+            );
+            labels.clear();
+            for s in &output.shapes {
+                collect(&s.shape, &mut labels)
+            }
+            output.textures_delta.clear();
+        }
+        labels
+    };
+    let home = render(&mut app);
+    assert!(home.contains("主机列表") && home.contains("新建 SSH 连接"));
+    for (page, expected) in [
+        (Page::Display, "实时预览"),
+        (Page::Model, "模型名称"),
+        (Page::Access, "完全访问"),
+        (Page::Security, "自动锁定"),
+    ] {
+        app.settings(page);
+        let settings = render(&mut app);
+        assert!(
+            settings.contains("保存设置") && settings.contains(expected),
+            "{settings}"
+        );
+    }
+    app.vault = None;
+    let locked = render(&mut app);
+    assert!(
+        locked.contains("解锁") && !locked.contains("主机列表") && !locked.contains("保存设置"),
+        "{locked}"
+    );
+    Ok(())
+}
+
+fn click_execute(term: &mut Terminal, tx: &tokio::sync::mpsc::UnboundedSender<Request>) {
+    fn find(s: &Shape) -> Option<Pos2> {
+        match s {
+            Shape::Text(t) if t.galley.job.text == "立即执行" => Some(t.pos + vec2(8., 8.)),
+            Shape::Vec(v) => v.iter().find_map(find),
+            _ => None,
+        }
+    }
+    let ctx = Context::default();
+    theme(&ctx);
+    let mut draw = |events| {
+        let mut frame = ctx.run_ui(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 600.))),
+                ..Default::default()
+            },
+            |ui| {
+                term.show(ui, tx, true);
+            },
+        );
+        frame.textures_delta.clear();
+        frame.shapes.iter().find_map(|s| find(&s.shape))
+    };
+    draw(vec![]);
+    let pos = draw(vec![]).expect("inline execution button");
+    for pressed in [true, false] {
+        draw(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+}
+
+#[tokio::test]
+async fn openssh_user_certificate() -> Result<()> {
+    use russh::keys::ssh_key::{LineEnding, certificate::Builder};
+    let dir = tempfile::tempdir()?;
+    let user = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let issuer = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let mut builder = Builder::new_with_random_nonce(
+        &mut rand::rng(),
+        user.public_key().key_data().clone(),
+        now - 60,
+        now + 3600,
+    )?;
+    builder.valid_principal("cert-user")?;
+    let cert = builder.sign(&issuer)?;
+    let mut h = Host::default();
+    h.keyfile = dir.path().join("id_ed25519").to_string_lossy().into_owned();
+    h.certificate = format!("{}-cert.pub", h.keyfile);
+    std::fs::write(&h.keyfile, user.to_openssh(LineEnding::LF)?.as_bytes())?;
+    std::fs::write(&h.certificate, cert.to_openssh()?)?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    h.user = "cert-user".into();
+    h.addr = "127.0.0.1".into();
+    h.port = tcp.local_addr()?.port();
+    let config = server::Config {
+        keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?],
+        ..Default::default()
+    };
+    tokio::spawn(async move {
+        let (socket, _) = tcp.accept().await.unwrap();
+        let _ = server::run_stream(Arc::new(config), socket, Server::default())
+            .await
+            .unwrap()
+            .await;
+    });
+    let mut conn = Connection::new(h);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(e) = conn.events.recv().await {
+            match e {
+                Message::Trust(_, tx) => tx.send(true).unwrap(),
+                Message::Ready => return,
+                Message::End(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        panic!("no SSH session")
+    })
+    .await?;
+    Ok(())
+}
+
+#[derive(Default, Clone)]
+struct Uploads(Arc<std::sync::Mutex<Vec<String>>>);
+impl Uploads {
+    fn ok(id: u32) -> Status {
+        Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        }
+    }
+}
+impl russh_sftp::server::Handler for Uploads {
+    type Error = StatusCode;
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: String,
+        _: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        self.0.lock().unwrap().push(path);
+        Ok(Self::ok(id))
+    }
+    async fn open(
+        &mut self,
+        id: u32,
+        path: String,
+        flags: russh_sftp::protocol::OpenFlags,
+        _: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        assert!(flags.contains(russh_sftp::protocol::OpenFlags::EXCLUDE));
+        if path.ends_with("conflict") {
+            return Err(StatusCode::Failure);
+        }
+        Ok(Handle {
+            id,
+            handle: path.into(),
+        })
+    }
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        _: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        self.0.lock().unwrap().push(format!(
+            "{}={}",
+            String::from_utf8_lossy(handle.as_ref()),
+            String::from_utf8_lossy(&data)
+        ));
+        Ok(Self::ok(id))
+    }
+    async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+        Ok(Self::ok(id))
+    }
+}
+#[tokio::test]
+async fn mixed_folder_upload() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("project");
+    let single = dir.path().join("log.txt");
+    let conflict = dir.path().join("conflict");
+    std::fs::create_dir_all(root.join("empty"))?;
+    std::fs::write(root.join("README"), "ok")?;
+    std::fs::write(&single, "log")?;
+    std::fs::write(&conflict, "old")?;
+    let (a, b) = tokio::io::duplex(65536);
+    let server = Uploads::default();
+    let records = server.0.clone();
+    tokio::spawn(async move {
+        russh_sftp::server::run(b, server).await;
+    });
+    let session = russh_sftp::client::SftpSession::new(a).await?;
+    let result = files::run(
+        Some(&session),
+        Job::Upload("/remote".into(), vec![conflict, root, single]),
+    )
+    .await?;
+    assert!(matches!(result,Change::Done(s) if s.contains("2 项") && s.contains("1 项未完成")));
+    let mut received = records.lock().unwrap().clone();
+    received.sort();
+    assert_eq!(
+        received,
+        [
+            "/remote/log.txt=log",
+            "/remote/project",
+            "/remote/project/README=ok",
+            "/remote/project/empty"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn trust_only_after_explicit_click() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut app = App::new(temp.path().join("test.json"));
+    let mut h = Host::default();
+    h.name = "开发环境".into();
+    h.user = "dev".into();
+    h.addr = "192.0.2.14".into();
+    h.port = 22;
+    app.vault.as_mut().unwrap().config.hosts.push(h);
+    app.sess.host = Some(0);
+    let ctx = Context::default();
+    theme(&ctx);
+    let fp = "SHA256:Yw5GdGfoSYGdOei8Z5gQp2p8McA3FnKjIUdE9TzVD2Q";
+    let click = |app: &mut App, name: &str| click_modal(&ctx, app, name);
+    let (reply, mut result) = oneshot::channel();
+    app.dialog = Some(Dialog::Trust(fp.into(), reply));
+    let out = click(&mut app, "复制指纹");
+    assert!(
+        out.platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c,OutputCommand::CopyText(s) if s==fp))
+    );
+    assert!(matches!(
+        result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    click(&mut app, "取消连接");
+    assert!(!result.try_recv()?);
+    assert!(app.dialog.is_none() && app.vault.as_ref().unwrap().config.hosts[0].pin.is_empty());
+    let (reply, mut result) = oneshot::channel();
+    app.dialog = Some(Dialog::Trust(fp.into(), reply));
+    click(&mut app, "信任并连接");
+    assert!(result.try_recv()?);
+    assert_eq!(
+        Vault::load(&app.store, None)?.unwrap().config.hosts[0].pin,
+        fp
+    );
+    Ok(())
+}
+fn draw_modal(ctx: &Context, app: &mut App, events: Vec<Event>) -> FullOutput {
+    let mut f = ctx.run_ui(
+        RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(990., 660.))),
+            ..Default::default()
+        },
+        |ui| app.modal(ui.ctx()),
+    );
+    f.textures_delta.clear();
+    f
+}
+fn click_modal(ctx: &Context, app: &mut App, name: &str) -> FullOutput {
+    for _ in 0..3 {
+        draw_modal(ctx, app, vec![]);
+    }
+    let frame = draw_modal(ctx, app, vec![]);
+    let pos = frame
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Text(t) if t.galley.job.text == name => Some(t.pos + vec2(6., 7.)),
+            _ => None,
+        })
+        .expect("visible action");
+    let pointer = |pressed| {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    draw_modal(ctx, app, pointer(true));
+    draw_modal(ctx, app, pointer(false))
+}
+#[test]
+fn editor_protects_unsaved_changes_at_minimum_size() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut app = App::new(dir.path().join("vault.json"));
+    let ctx = Context::default();
+    theme(&ctx);
+    let path = "/home/dev/config.toml";
+    app.dialog = Some(Dialog::Document(Document::Text {
+        path: path.into(),
+        text: format!("{}\n{}", "abc".repeat(500), "第二行\n".repeat(200)),
+        original: "old".into(),
+        discard: false,
+    }));
+    let copy = click_modal(&ctx, &mut app, "复制路径");
+    assert!(
+        copy.platform_output
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd,OutputCommand::CopyText(p) if p==path))
+    );
+    click_modal(&ctx, &mut app, "取消");
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::Document(Document::Text { discard: true, .. }))
+    ));
+    click_modal(&ctx, &mut app, "继续编辑");
+    app.sess.ready = true;
+    let key = Event::Key {
+        key: Key::S,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    draw_modal(&ctx, &mut app, vec![key]);
+    assert!(app.sess.working && app.dialog.is_some());
+    app.sess.working = false;
+    app.notice = "远端文件已变化".into();
+    click_modal(&ctx, &mut app, "取消");
+    click_modal(&ctx, &mut app, "放弃修改");
+    assert!(app.dialog.is_none());
+    Ok(())
+}
+#[tokio::test]
+async fn model_retries_rejected_limits_and_preserves_long_answers() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut m = Model::default();
+    m.url = format!("http://{}/v1", server.local_addr()?);
+    m.name = "custom".into();
+    m.output_tokens = Some(8192);
+    let mock = tokio::spawn(async move {
+        let mut previous = 0;
+        for i in 0..3 {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let body = loop {
+                let mut block = [0; 4096];
+                let n = stream.read(&mut block).await.unwrap();
+                assert_ne!(n, 0);
+                buf.extend_from_slice(&block[..n]);
+                if let Some(j) = buf.windows(4).position(|s| s == b"\r\n\r\n")
+                    && let Ok(body) = serde_json::from_slice::<serde_json::Value>(&buf[j + 4..])
+                {
+                    break body;
+                }
+            };
+            let len = body["messages"][1]["content"].as_str().unwrap().len();
+            let (status, reply) = match i {
+                0 => {
+                    assert_eq!(body["max_tokens"], 8192);
+                    (
+                        "400 Bad Request",
+                        "unsupported parameter max_tokens".to_string(),
+                    )
+                }
+                1 => {
+                    assert_eq!(body["max_completion_tokens"], 8192);
+                    previous = len;
+                    ("400 Bad Request", "context_length_exceeded".to_string())
+                }
+                _ => {
+                    assert!(len < previous);
+                    assert_eq!(body["max_completion_tokens"], 8192);
+                    ("200 OK",serde_json::json!({"choices":[{"message":{"content":"abcde ".repeat(6000)}}]}).to_string())
+                }
+            };
+            stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let mut b = ai::Budget::new(&m)?;
+    let text = ai::ask(&m, &mut b, &"hello world ".repeat(300)).await?;
+    mock.await?;
+    assert_eq!(text.len(), 36000);
+    Ok(())
+}

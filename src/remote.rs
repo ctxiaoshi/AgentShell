@@ -1,0 +1,375 @@
+use crate::{
+    ai,
+    files::{self, Change, Job},
+    vault::{Host, Model},
+};
+use anyhow::{Result, bail, ensure};
+use russh::{ChannelMsg, client, keys::*};
+use russh_sftp::client::SftpSession;
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+
+enum Work {
+    File(Job),
+    Suggest(String, bool),
+}
+pub enum Request {
+    Suggest(String, bool),
+    Usage(String),
+    Data(Vec<u8>),
+    Resize(u16, u16),
+    Files(Job),
+    Ask(Model, String),
+    Stop,
+}
+pub enum Event {
+    Candidates(String, bool, Vec<files::Entry>),
+    Usage(String, Option<Usage>),
+    Trust(String, oneshot::Sender<bool>),
+    Ready,
+    Output(Vec<u8>),
+    Stats(Stats),
+    Files(Change),
+    Error(String),
+    Answer(String),
+    Proposal(ai::Command, bool, oneshot::Sender<Option<String>>),
+    End(String),
+}
+pub struct Connection {
+    pub send: mpsc::UnboundedSender<Request>,
+    pub events: mpsc::Receiver<Event>,
+    task: JoinHandle<()>,
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+impl Connection {
+    pub fn new(host: Host) -> Self {
+        let (send, rx) = mpsc::unbounded_channel();
+        let (tx, events) = mpsc::channel(128);
+        let task = tokio::spawn(async move {
+            let msg = match run(host, rx, tx.clone()).await {
+                Ok(()) => "连接已关闭".into(),
+                Err(e) => format!("{e:#}"),
+            };
+            let _ = tx.send(Event::End(msg)).await;
+        });
+        Self { send, events, task }
+    }
+}
+type Tx = mpsc::Sender<Event>;
+struct Handler {
+    pin: String,
+    tx: Tx,
+}
+impl client::Handler for Handler {
+    type Error = anyhow::Error;
+    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+            bail!("暂不支持 SSH 主机证书")
+        };
+        let fp = key.fingerprint(HashAlg::Sha256).to_string();
+        if self.pin.is_empty() {
+            let (send, rx) = oneshot::channel();
+            let _ = self.tx.send(Event::Trust(fp.clone(), send)).await;
+            if !rx.await.unwrap_or(false) {
+                return Ok(false);
+            }
+            self.pin = fp.clone();
+        }
+        ensure!(
+            self.pin == fp,
+            "主机指纹变化，已拒绝连接。请向管理员核实。\n当前 {fp}"
+        );
+        Ok(true)
+    }
+}
+type Ssh = client::Handle<Handler>;
+async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Result<()> {
+    let config = client::Config {
+        keepalive_interval: Some(Duration::from_secs(30)),
+        ..Default::default()
+    };
+    let handler = Handler {
+        pin: h.pin.clone(),
+        tx: tx.clone(),
+    };
+    let mut ssh = timeout(
+        Duration::from_secs(120),
+        client::connect(Arc::new(config), (h.addr.as_str(), h.port), handler),
+    )
+    .await??;
+    ensure!(
+        h.certificate.is_empty() || !h.keyfile.is_empty(),
+        "用户证书需要对应的 SSH 私钥"
+    );
+    let auth = if h.keyfile.is_empty() {
+        ssh.authenticate_password(&h.user, &h.password).await?
+    } else {
+        let key = load_secret_key(
+            &h.keyfile,
+            (!h.password.is_empty()).then_some(h.password.as_str()),
+        )?;
+        if !h.certificate.is_empty() {
+            let cert = load_openssh_certificate(&h.certificate)?;
+            ensure!(
+                cert.public_key() == key.public_key().key_data(),
+                "OpenSSH 用户证书与私钥不匹配"
+            );
+            ssh.authenticate_openssh_cert(&h.user, Arc::new(key), cert)
+                .await?
+        } else {
+            let hash = ssh.best_supported_rsa_hash().await?.flatten();
+            ssh.authenticate_publickey(&h.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+                .await?
+        }
+    };
+    ensure!(auth.success(), "SSH 认证失败，请检查登录凭据和证书");
+    drop(h);
+    let ssh = Arc::new(ssh);
+    let mut ch = ssh.channel_open_session().await?;
+    ch.request_pty(true, "xterm-256color", 90, 30, 0, 0, &[])
+        .await?;
+    ch.request_shell(true).await?;
+    let mut tasks = JoinSet::new();
+    let (file_tx, mut file_rx) = mpsc::unbounded_channel();
+    let (session, events) = (ssh.clone(), tx.clone());
+    tasks.spawn(async move {
+        let sftp = timeout(Duration::from_secs(15), async {
+            let c = session.channel_open_session().await?;
+            c.request_subsystem(true, "sftp").await?;
+            Ok::<_, anyhow::Error>(SftpSession::new(c.into_stream()).await?)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+        while let Some(work) = file_rx.recv().await {
+            let job = match work {
+                Work::File(j) => j,
+                Work::Suggest(path, terminal) => {
+                    let entries = if let Some(s) = &sftp {
+                        files::list(s, &path)
+                            .await
+                            .map(|l| l.entries)
+                            .unwrap_or_default()
+                    } else {
+                        vec![]
+                    };
+                    if events
+                        .send(Event::Candidates(path, terminal, entries))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let evt = match files::run(sftp.as_ref(), job).await {
+                Ok(change) => Event::Files(change),
+                Err(e) => Event::Error(format!("{e:#}")),
+            };
+            if events.send(evt).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut agent: Option<tokio::task::AbortHandle> = None;
+
+    let usage_ssh = ssh.clone();
+    let mut usage_task: Option<tokio::task::AbortHandle> = None;
+    let events = tx.clone();
+    tasks.spawn(async move {
+        loop {
+            if let Ok(Ok(stats)) = timeout(Duration::from_secs(10), sample(&ssh)).await {
+                if events.send(Event::Stats(stats)).await.is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+    let _ = tx.send(Event::Ready).await;
+    loop {
+        tokio::select! {
+            msg=ch.wait()=>match msg{
+                Some(ChannelMsg::Data{data}|ChannelMsg::ExtendedData{data,..})=>{
+                    if tx.send(Event::Output(data.to_vec())).await.is_err(){break}
+                }
+                Some(ChannelMsg::Failure)=>bail!("主机拒绝分配终端或启动 Shell"),
+                Some(ChannelMsg::Eof|ChannelMsg::Close|ChannelMsg::ExitStatus{..})|None=>break,
+                _=>{}
+            },
+            req=rx.recv()=>match req{
+                Some(Request::Data(bytes))=>ch.data_bytes(bytes).await?,
+                Some(Request::Resize(w,h))=>ch.window_change(w.into(),h.into(),0,0).await?,
+                Some(Request::Files(job))=>{let _=file_tx.send(Work::File(job));}
+                Some(Request::Suggest(path,term))=>{let _=file_tx.send(Work::Suggest(path,term));}
+                Some(Request::Usage(path))=>{
+                    if let Some(old)=usage_task.take(){old.abort();}
+                    let (ssh,events)=(usage_ssh.clone(),tx.clone());
+                    usage_task=Some(tasks.spawn(async move{
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let usage=timeout(Duration::from_secs(12),usage(&ssh,&path)).await.ok().and_then(Result::ok);
+                        let _=events.send(Event::Usage(path,usage)).await;
+                    }));
+                }
+                Some(Request::Ask(m,p))=>{
+                    let events=tx.clone();
+
+                    agent=Some(tasks.spawn(async move{
+                        let msg=run_agent(&events,m,p).await.unwrap_or_else(|e|format!("AI · {e:#}"));
+                        let _=events.send(Event::Answer(msg)).await;
+                    }));
+                }
+                Some(Request::Stop)=>{if let Some(a)=agent.take(){a.abort();}},
+                None=>break
+            },
+            _=tasks.join_next(),if !tasks.is_empty()=>{}
+        }
+    }
+    Ok(())
+}
+
+pub struct Stats {
+    pub cpu: f32,
+    pub ram: f32,
+    pub disk: f32,
+    pub rx: u64,
+    pub tx: u64,
+    pub gpu: Option<f32>,
+}
+const SAMPLE: &str = r#"export LC_ALL=C
+sample() {
+awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8+$9,$5+$6;exit}' /proc/stat
+awk -F'[: ]+' 'NR>2 && $2!="lo"{d+=$3;u+=$11}END{printf "%.0f %.0f\n",d,u}' /proc/net/dev
+}
+sample
+sleep 1
+sample
+awk '/MemTotal:/{t=$2}/MemAvailable:/{a=$2}END{if(t)print 100*(t-a)/t}' /proc/meminfo
+df -P / | awk 'NR==2{gsub(/%/,"",$5);print $5}'
+if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits | head -1
+else for f in /sys/class/drm/card*/device/gpu_busy_percent; do if test -r "$f"; then cat "$f";break;fi;done;fi"#;
+fn parse(buf: &[u8]) -> Result<Stats> {
+    let s = std::str::from_utf8(buf)?;
+    let v = s
+        .split_whitespace()
+        .map(str::parse::<f64>)
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(v.len() >= 10 && v[4] > v[0], "数据不足");
+    Ok(Stats {
+        cpu: (100. * (1. - (v[5] - v[1]) / (v[4] - v[0]))) as f32,
+        ram: v[8] as f32,
+        disk: v[9] as f32,
+        rx: (v[6] - v[2]) as u64,
+        tx: (v[7] - v[3]) as u64,
+        gpu: v.get(10).map(|n| *n as f32),
+    })
+}
+async fn sample(ssh: &Ssh) -> Result<Stats> {
+    parse(&collect(ssh, SAMPLE).await?)
+}
+pub struct Usage {
+    pub bytes: u64,
+    pub total: u64,
+    pub partial: bool,
+}
+fn usage_command(path: &str) -> Result<String> {
+    ensure!(path.starts_with('/') && !path.contains('\0'), "无效目录");
+    let literal = path.replace('\'', r"'\''");
+    Ok(format!(
+        r#"export LC_ALL=C
+cd '{literal}' || exit 1
+if command -v timeout >/dev/null 2>&1; then timeout 9 du -skx . 2>/dev/null; else du -skx . 2>/dev/null; fi
+echo $?
+df -Pk . | awk 'NR==2 {{print $2}}'"#
+    ))
+}
+fn parse_usage(data: &[u8]) -> Result<Usage> {
+    let mut lines = std::str::from_utf8(data)?.lines();
+    let blocks = lines
+        .next()
+        .and_then(|l| l.strip_suffix('.'))
+        .unwrap_or("")
+        .trim()
+        .parse::<u64>()?;
+    let status = lines.next().unwrap_or("").parse::<u32>()?;
+    let total = lines.next().unwrap_or("").trim().parse::<u64>()?;
+    ensure!(total > 0 && status <= 1, "无法统计");
+    Ok(Usage {
+        bytes: blocks.saturating_mul(1024),
+        total: total.saturating_mul(1024),
+        partial: status != 0,
+    })
+}
+async fn usage(ssh: &Ssh, path: &str) -> Result<Usage> {
+    parse_usage(&collect(ssh, &usage_command(path)?).await?)
+}
+#[test]
+fn directory_usage() {
+    assert_eq!(
+        usage_command("/a'b $(foo)").unwrap().lines().nth(1),
+        Some(r"cd '/a'\''b $(foo)' || exit 1")
+    );
+    assert!(usage_command("..").is_err());
+    assert!(parse_usage(b"124\n99999\n").is_err());
+    let u = parse_usage(b"512\t.\n1\n1024\n").unwrap();
+    assert!(u.partial && u.bytes * 2 == u.total);
+}
+async fn collect(ssh: &Ssh, command: &str) -> Result<Vec<u8>> {
+    let mut ch = ssh.channel_open_session().await?;
+    ch.exec(true, command).await?;
+    let mut buf = vec![];
+    while let Some(msg) = ch.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => {
+                ensure!(buf.len() < 4096, "异常采样");
+                buf.extend_from_slice(&data);
+            }
+            ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::Failure => break,
+            _ => {}
+        }
+    }
+    Ok(buf)
+}
+#[test]
+fn stats() {
+    let s = parse(b"100 50 10 20 200 120 20 50 45 30 8").unwrap();
+    assert_eq!((s.cpu, s.rx, s.tx, s.gpu), (30., 10, 30, Some(8.)));
+}
+
+async fn run_agent(tx: &Tx, m: Model, mut prompt: String) -> Result<String> {
+    let mut budget = ai::Budget::new(&m)?;
+    for turn in 0..=5 {
+        let answer = ai::ask(&m, &mut budget, &prompt).await?;
+        let Some(proposal) = ai::instruction(&answer) else {
+            return Ok(answer);
+        };
+        if turn == 5 {
+            return Ok("已达本轮 5 条命令上限，请检查结果后再继续。".into());
+        }
+        let cmd = proposal.command.clone();
+        let (reply, result) = oneshot::channel();
+        let auto = m.access.permits(&cmd);
+        if tx
+            .send(Event::Proposal(proposal, auto, reply))
+            .await
+            .is_err()
+        {
+            bail!("已断开")
+        }
+        let Some(output) = result.await.unwrap_or(None) else {
+            return Ok("已停止本轮操作。".into());
+        };
+        let clean = ai::redact(&output);
+        prompt = budget.follow_up(&prompt, &cmd, &clean)?;
+    }
+    unreachable!()
+}

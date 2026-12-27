@@ -1,0 +1,984 @@
+use super::*;
+use files::{Entry, join, parent, size};
+
+pub fn primary(ui: &mut Ui, label: &str) -> bool {
+    ui.add(
+        Button::new(RichText::new(label).color(BG).strong())
+            .min_size(vec2(116., 36.))
+            .fill(ACCENT)
+            .corner_radius(5.),
+    )
+    .clicked()
+}
+use crate::icons::tool;
+pub fn icon(e: &Entry) -> (&'static str, Color32) {
+    let blue = Color32::from_rgb(113, 183, 255);
+    let gold = Color32::from_rgb(242, 193, 87);
+    if e.dir {
+        return ("folder", gold);
+    }
+    if e.link {
+        return ("link", MUTED);
+    }
+    if files::archive(&e.name) {
+        return ("file-archive", WARN);
+    }
+    match e.name.to_lowercase().rsplit('.').next().unwrap_or("") {
+        "jpg" | "png" | "svg" | "webp" | "gif" => ("file-image", Color32::LIGHT_RED),
+        "py" | "rs" | "ts" | "js" | "go" | "cpp" | "html" => ("file-code", blue),
+        "toml" | "json" | "yml" | "yaml" | "ini" | "conf" => ("braces", ACCENT),
+        "sh" | "bash" => ("terminal", ACCENT),
+        "md" => ("file-text", blue),
+        "log" => ("file-text", MUTED),
+        _ => ("file", MUTED),
+    }
+}
+fn add_host() -> Dialog {
+    let mut h = Host::default();
+    h.port = 22;
+    host::form(None, h)
+}
+fn file_row(ui: &mut Ui, e: &Entry, pick: bool) -> (bool, bool) {
+    let (glyph, color) = icon(e);
+    let (area, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
+    let pen = ui.painter();
+    if response.hovered() {
+        pen.rect_filled(area, 4., BORDER);
+    }
+    let y = area.center().y;
+    icons::draw(pen, glyph, pos2(area.left() + 13., y), 16., color);
+    let tail = if e.dir {
+        if pick { "进入".into() } else { "›".into() }
+    } else {
+        size(e.size)
+    };
+    let right = area.right() - if pick { 8. } else { 31. };
+    let l = pen.text(
+        pos2(right, y),
+        Align2::RIGHT_CENTER,
+        tail,
+        FontId::proportional(12.),
+        MUTED,
+    );
+    let clip = area.intersect(Rect::from_min_max(
+        area.min,
+        pos2(l.left() - 5., area.bottom()),
+    ));
+    pen.with_clip_rect(clip).text(
+        pos2(area.left() + 29., y),
+        Align2::LEFT_CENTER,
+        &e.name,
+        FontId::proportional(14.),
+        INK,
+    );
+    let extra = if !pick && !e.dir && !e.link {
+        let rect = Rect::from_center_size(pos2(area.right() - 12., y), vec2(24., 26.));
+        let r = ui.interact(rect, response.id.with("download"), Sense::click());
+        icons::draw(
+            ui.painter(),
+            "download",
+            rect.center(),
+            14.,
+            if r.hovered() { ACCENT } else { MUTED },
+        );
+        r.on_hover_text("下载文件").clicked()
+    } else {
+        false
+    };
+    (response.on_hover_text(&e.name).clicked(), extra)
+}
+fn frame() -> Frame {
+    Frame::new()
+        .fill(PANEL)
+        .inner_margin(Margin::symmetric(12, 9))
+}
+impl App {
+    pub fn panels(&mut self, ui: &mut Ui) {
+        Panel::top("top")
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(13, 6)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icons::mark(ui, "terminal", 21., ACCENT);
+                    ui.label(RichText::new("AgentShell").size(17.).strong());
+                    ui.add_space(10.);
+                    ui.separator();
+                    if tool(
+                        ui,
+                        if self.hide_hosts {
+                            "panel-left-open"
+                        } else {
+                            "panel-left-close"
+                        },
+                        "主机列表",
+                    ) {
+                        self.hide_hosts = !self.hide_hosts;
+                    }
+                    if self.sess.host.is_some() && tool(ui, "plus", "添加主机") {
+                        self.dialog = Some(add_host());
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if tool(ui, "settings", "设置") {
+                            self.settings(Page::Display);
+                        }
+                        if tool(ui, "lock", "锁定  Ctrl+Shift+L") {
+                            if self.vault.as_ref().unwrap().protected() {
+                                self.lock(ui.ctx())
+                            } else {
+                                self.settings(Page::Security);
+                                self.notice = "请先设置主密码".into()
+                            }
+                        }
+                        ui.separator();
+                        if icons::button(
+                            ui,
+                            "panel-right",
+                            "文件管理",
+                            if self.hide_files {
+                                Color32::TRANSPARENT
+                            } else {
+                                SELECTED
+                            },
+                            if self.hide_files { MUTED } else { ACCENT },
+                        ) {
+                            self.hide_files = !self.hide_files;
+                            if !self.hide_files && self.sess.ready && !self.sess.working {
+                                self.refresh();
+                            }
+                        }
+                    });
+                });
+            });
+        if self.vault.is_none() {
+            return;
+        }
+        Panel::bottom("bottom")
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(14, 6)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let s = &self.sess;
+                    let status = if s.ready {
+                        "已连接   SSH"
+                    } else if s.conn.is_some() {
+                        "正在连接"
+                    } else {
+                        "未连接"
+                    };
+                    ui.colored_label(if s.ready { ACCENT } else { MUTED }, format!("●  {status}"));
+                    if let Some(v) = &s.stats {
+                        for (glyph, label, pct) in [
+                            ("cpu", "CPU", Some(v.cpu)),
+                            ("memory-stick", "内存", Some(v.ram)),
+                            ("monitor", "GPU", v.gpu),
+                            ("hard-drive", "磁盘 /", Some(v.disk)),
+                        ] {
+                            if let Some(n) = pct {
+                                ui.separator();
+                                icons::mark(ui, glyph, 15., MUTED);
+                                ui.label(format!("{label} {n:.0}%"));
+                                ui.add(
+                                    ProgressBar::new((n / 100.).clamp(0., 1.))
+                                        .desired_width(36.)
+                                        .desired_height(3.)
+                                        .fill(ACCENT),
+                                );
+                            }
+                        }
+                        ui.separator();
+                        ui.label(format!("↓ {}/s    ↑ {}/s", size(v.rx), size(v.tx)));
+                    } else if s.ready {
+                        ui.weak("等待 Linux 主机采样…");
+                    }
+                    if s.working {
+                        ui.spinner();
+                    }
+                });
+            });
+        if !self.notice.is_empty() && self.dialog.is_none() {
+            Panel::bottom("notice").frame(frame()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("×").clicked() {
+                        self.notice.clear()
+                    }
+                    ui.add(Label::new(RichText::new(&self.notice).color(WARN)).wrap());
+                });
+            });
+        }
+        if self.hide_hosts {
+            self.search_active = false;
+        }
+        if self.hide_files {
+            self.sess.editing_path = false;
+            self.sess.address.reset();
+        }
+        if !self.hide_hosts {
+            Panel::left("hosts")
+                .default_size(234.)
+                .size_range(204.0..=320.0)
+                .frame(frame())
+                .show(ui, |ui| self.hosts(ui));
+        }
+        if !self.hide_files {
+            Panel::right("files")
+                .default_size(282.)
+                .size_range(270.0..=430.0)
+                .frame(frame())
+                .show(ui, |ui| self.files(ui));
+        }
+        CentralPanel::default()
+            .frame(Frame::new().fill(BG).inner_margin(14))
+            .show(ui, |ui| self.shell(ui));
+        if self.sess.term.picking && self.dialog.is_none() {
+            self.picker(ui.ctx())
+        }
+    }
+    fn hosts(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("主机列表").size(14.).strong());
+            ui.colored_label(
+                MUTED,
+                self.vault.as_ref().unwrap().config.hosts.len().to_string(),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if tool(ui, "plus", "添加主机") {
+                    self.dialog = Some(add_host())
+                }
+            });
+        });
+        self.search_active = ui
+            .add(
+                TextEdit::singleline(&mut self.filter)
+                    .margin(Margin::symmetric(10, 8))
+                    .hint_text("搜索名称或地址")
+                    .desired_width(f32::INFINITY),
+            )
+            .paste_on_right_click()
+            .has_focus();
+        ui.add_space(3.);
+        let mut next = None;
+        let hosts = &self.vault.as_ref().unwrap().config.hosts;
+        ScrollArea::vertical().show(ui, |ui| {
+            for (idx, h) in hosts.iter().enumerate() {
+                if !format!("{} {}", h.addr, h.name)
+                    .to_lowercase()
+                    .contains(&self.filter.to_lowercase())
+                {
+                    continue;
+                }
+                let selected = self.sess.host == Some(idx);
+                let (rect, r) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 57.), Sense::click());
+                let pen = ui.painter().with_clip_rect(rect);
+                if selected || r.hovered() {
+                    pen.rect_filled(rect, 6., if selected { SELECTED } else { BORDER });
+                }
+                let p = rect.left_top();
+                icons::draw(
+                    &pen,
+                    "server",
+                    p + vec2(20., 27.),
+                    18.,
+                    if selected { ACCENT } else { MUTED },
+                );
+                if selected && self.sess.ready {
+                    pen.circle_filled(p + vec2(26., 34.), 3.5, Color32::from_rgb(101, 194, 140));
+                }
+                pen.text(
+                    p + vec2(40., 17.),
+                    Align2::LEFT_CENTER,
+                    &h.name,
+                    FontId::proportional(15.),
+                    if selected { ACCENT } else { INK },
+                );
+                pen.text(
+                    p + vec2(40., 39.),
+                    Align2::LEFT_CENTER,
+                    format!("{}@{}:{}", h.user, h.addr, h.port),
+                    FontId::proportional(12.),
+                    MUTED,
+                );
+                if r.clicked() && (!selected || self.sess.conn.is_none()) {
+                    next = Some(idx);
+                }
+                r.on_hover_text("单击连接 · 右键管理").context_menu(|ui| {
+                    if ui
+                        .add_enabled(!selected || self.sess.conn.is_none(), Button::new("编辑"))
+                        .clicked()
+                    {
+                        self.dialog = Some(host::form(Some(idx), h.clone()));
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(self.sess.conn.is_none(), Button::new("删除"))
+                        .clicked()
+                    {
+                        self.notice.clear();
+                        self.dialog = Some(Dialog::Delete(idx));
+                        ui.close();
+                    }
+                });
+            }
+            if hosts.is_empty() {
+                ui.add_space(9.);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("暂无主机").size(13.).color(MUTED));
+                });
+            }
+        });
+        if let Some(idx) = next {
+            if self.sess.conn.is_some() {
+                self.notice.clear();
+                self.dialog = Some(Dialog::Switch(idx))
+            } else {
+                self.connect(idx)
+            }
+        }
+    }
+    fn files(&mut self, ui: &mut Ui) {
+        let drop_rect = ui.available_rect_before_wrap();
+        let mut job = None;
+        let current = self
+            .sess
+            .files
+            .as_ref()
+            .map_or(".", |l| l.path.as_str())
+            .to_owned();
+        let cwd = current.as_str();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("文件管理").size(16.).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.;
+                if tool(ui, "x", "收起文件管理") {
+                    self.hide_files = true;
+                }
+                ui.add_enabled_ui(self.sess.ready && !self.sess.working, |ui| {
+                    if tool(ui, "folder-plus", "新建文件夹") {
+                        self.notice.clear();
+                        self.dialog = Some(Dialog::Folder(String::new()))
+                    }
+                    if tool(ui, "folder", "上传文件夹")
+                        && let Some(p) = rfd::FileDialog::new().pick_folder()
+                    {
+                        job = Some(Job::Upload(cwd.into(), vec![p]))
+                    }
+                    if tool(ui, "upload", "上传文件")
+                        && let Some(p) = rfd::FileDialog::new().pick_file()
+                    {
+                        job = Some(Job::Upload(cwd.into(), vec![p]))
+                    }
+                    if tool(ui, "rotate-cw", "刷新") {
+                        job = Some(Job::List(cwd.into(), false))
+                    }
+                });
+            });
+        });
+        if !self.sess.ready {
+            ui.separator();
+            ui.add_space(8.);
+            ui.weak("连接主机后浏览远程文件");
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            if tool(ui, "arrow-up", "上级目录") {
+                job = Some(Job::List(parent(cwd), false))
+            }
+            if tool(ui, "home", "返回用户家目录") {
+                job = Some(Job::List(".".into(), false));
+            }
+            let s = &mut self.sess;
+            let menu = &mut s.address;
+            let id = ui.scope_id().with("address");
+            if self.dialog.is_some() {
+                menu.reset();
+            }
+            let mut enter = false;
+            if s.editing_path
+                && let Some(pick) = menu.keys(ui.ctx())
+            {
+                enter = pick.enter;
+                let at = pick.apply(&mut s.path);
+                if let Some(mut state) = TextEdit::load_state(ui.ctx(), id) {
+                    state
+                        .cursor
+                        .set_char_range(Some(text::CCursorRange::one(text::CCursor::new(at))));
+                    state.store(ui.ctx(), id);
+                }
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+            let out = TextEdit::singleline(&mut s.path)
+                .id(id)
+                .desired_width(f32::INFINITY)
+                .show(ui);
+            let r = Response::clone(&out.response).paste_on_right_click();
+            if r.changed()
+                && let (Some(cur), Some(c)) = (out.cursor_range, &s.conn)
+            {
+                menu.update(
+                    completion::Query::address(&s.path, cur.primary.index.into()),
+                    &c.send,
+                );
+            }
+            if let Some(pick) = menu.popup(ui.ctx(), r.rect.left_bottom() + vec2(0., 4.)) {
+                pick.apply(&mut s.path);
+                enter = true;
+            }
+            enter |= r.lost_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            s.editing_path = r.has_focus() || enter;
+            if enter {
+                menu.reset();
+                r.surrender_focus();
+                job = Some(Job::List(s.path.clone(), false));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.weak("名称");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.weak("大小     ");
+            });
+        });
+        ui.separator();
+        if let Some(l) = &self.sess.files {
+            ScrollArea::vertical()
+                .id_salt(cwd)
+                .auto_shrink([false, false])
+                .max_height((ui.available_height() - 85.).max(40.))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.;
+                    for e in &l.entries {
+                        let path = join(cwd, &e.name);
+                        let (open, download) = file_row(ui, e, false);
+                        if download {
+                            if let Some(local) = rfd::FileDialog::new()
+                                .set_file_name(e.name.replace(['\\', '/', ':'], "_"))
+                                .save_file()
+                            {
+                                job = Some(Job::Download(path, local))
+                            }
+                        } else if open {
+                            job = Some(if e.dir {
+                                Job::List(path, false)
+                            } else {
+                                Job::Open(path)
+                            });
+                        }
+                    }
+                    if l.entries.is_empty() {
+                        ui.weak("空目录 · 可拖入文件或文件夹上传");
+                    }
+                });
+            directory_footer(ui, l, self.sess.usage.as_ref(), self.sess.measuring);
+            if self.dialog.is_none()
+                && !self.hide_files
+                && !self.sess.term.picking
+                && !Popup::is_any_open(ui.ctx())
+                && let Some(paths) = file_drop(ui, drop_rect, cwd, self.sess.working)
+            {
+                job = Some(Job::Upload(cwd.into(), paths));
+            }
+        }
+        if let Some(j) = job {
+            self.job(j);
+        }
+    }
+    fn shell(&mut self, ui: &mut Ui) {
+        if self.sess.host.is_none() {
+            self.start_page(ui);
+            return;
+        }
+        let mut disconnect = false;
+        ui.horizontal(|ui| {
+            icons::mark(ui, "terminal", 17., MUTED);
+            if let Some(idx) = self.sess.host {
+                ui.add(
+                    Label::new(
+                        RichText::new(&self.vault.as_ref().unwrap().config.hosts[idx].name)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.sess.ready && self.sess.conn.is_none() {
+                        if primary(ui, "重新连接") {
+                            self.connect(idx);
+                        }
+                    } else if tool(ui, "unplug", "断开连接") {
+                        disconnect = true;
+                    }
+                    if tool(ui, "trash", "清屏并清除终端上下文") {
+                        self.sess.preview = None;
+                        self.sess.term.clear()
+                    }
+                    ui.menu_button(
+                        match self.sess.term.mode {
+                            Mode::Auto => "自动  \u{e70d}",
+                            Mode::Direct => "直通  \u{e70d}",
+                            Mode::Inline => "内联  \u{e70d}",
+                        },
+                        |ui| {
+                            for (m, name) in [
+                                (Mode::Auto, "自动识别提示符"),
+                                (Mode::Inline, "内联命令与 AI"),
+                                (Mode::Direct, "直通远端按键"),
+                            ] {
+                                if ui
+                                    .selectable_value(&mut self.sess.term.mode, m, name)
+                                    .clicked()
+                                {
+                                    ui.close()
+                                }
+                            }
+                        },
+                    );
+                    if self.sess.term.awaiting() {
+                        ui.colored_label(MUTED, "等待确认");
+                    } else if self.sess.term.busy {
+                        if ui.button("停止 AI").clicked() {
+                            self.request(Request::Stop);
+                            self.sess.term.stop();
+                        }
+                        ui.spinner();
+                    } else if self.sess.term.direct() && self.sess.ready {
+                        ui.weak("直通");
+                    } else if ui.available_width() > 115. {
+                        let m = &self.vault.as_ref().unwrap().config.model;
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(format!("AI   ·   {}", m.access.label()))
+                                        .color(MUTED),
+                                )
+                                .frame_when_inactive(false),
+                            )
+                            .clicked()
+                        {
+                            self.settings(Page::Access);
+                        }
+                    }
+                });
+            }
+        });
+        ui.separator();
+        if disconnect {
+            self.disconnected();
+            self.notice.clear();
+            return;
+        }
+        if self.sess.ready {
+            let right = ui.rect_contains_pointer(ui.available_rect_before_wrap())
+                && ui.input(|i| i.pointer.secondary_pressed());
+            let active = self.dialog.is_none()
+                && !Popup::is_any_open(ui.ctx())
+                && (right || (!self.sess.editing_path && !self.search_active));
+            if right && active && self.sess.preview.is_none() {
+                ui.memory_mut(|m| m.stop_text_input());
+                self.sess.term.focus = true;
+            }
+            if let Some(c) = &self.sess.conn
+                && let Some(act) = self.sess.term.show_inline(
+                    ui,
+                    &c.send,
+                    active,
+                    self.sess
+                        .preview
+                        .as_mut()
+                        .map(|p| (p, &self.vault.as_ref().unwrap().config.model)),
+                )
+            {
+                self.action(act);
+            }
+        } else if self.sess.host.is_some() {
+            if self.sess.conn.is_some() {
+                ui.spinner();
+            }
+            let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let _ = self.sess.term.show(ui, &tx, false);
+        }
+    }
+    fn picker(&mut self, ctx: &Context) {
+        let Some(l) = &self.sess.picker else { return };
+        let mut add = None;
+        let mut go = None;
+        let mut pos = self.sess.term.anchor;
+        if pos.y > ctx.content_rect().bottom() - 365. {
+            pos.y -= 370.
+        }
+        Area::new(Id::unique("picker"))
+            .order(Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                Frame::popup(ui.style())
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1., BORDER))
+                    .corner_radius(10.)
+                    .inner_margin(14)
+                    .show(ui, |ui| {
+                        ui.set_width(315.);
+                        if dialogs::heading(ui, "folder", "引用文件或目录") {
+                            self.sess.term.picking = false;
+                        }
+                        ui.horizontal(|ui| {
+                            if tool(ui, "arrow-up", "上级目录") {
+                                go = Some(parent(&l.path));
+                            }
+                            ui.add(Label::new(RichText::new(&l.path).monospace()).truncate())
+                                .on_hover_text(&l.path);
+                        });
+                        ScrollArea::vertical()
+                            .max_height(164.)
+                            .id_salt(&l.path)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.;
+                                for e in &l.entries {
+                                    if !e.link && file_row(ui, e, true).0 {
+                                        let p = join(&l.path, &e.name);
+                                        if e.dir { go = Some(p) } else { add = Some(p) }
+                                    }
+                                }
+                            });
+                        ui.separator();
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary(ui, "引用此目录") {
+                                add = Some(l.path.clone());
+                            }
+                            if ui.add_sized([76., 36.], Button::new("取消")).clicked() {
+                                self.sess.term.picking = false;
+                            }
+                        });
+                    });
+            });
+        if let Some(p) = go {
+            self.job(Job::List(p, true));
+        }
+        if let Some(p) = add {
+            let t = &mut self.sess.term;
+            if t.line.as_bytes().get(t.mention) == Some(&b'@') {
+                t.line
+                    .replace_range(t.mention..t.mention + 1, &format!("@{p} "));
+                t.after_pick = Some(t.line[..t.mention].chars().count() + p.chars().count() + 2);
+            } else {
+                t.picking = false;
+                return;
+            }
+            if !t.refs.contains(&p) {
+                t.refs.push(p)
+            }
+            t.picking = false;
+            t.focus = true;
+        }
+    }
+}
+
+fn editor(ui: &mut Ui, text: &mut String, hint: &str, secret: bool) {
+    ui.add(
+        TextEdit::singleline(text)
+            .password(secret)
+            .hint_text(hint)
+            .desired_width(f32::INFINITY)
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(5.)
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .stroke(Stroke::new(1., BORDER)),
+            ),
+    )
+    .paste_on_right_click();
+}
+fn path_field(ui: &mut Ui, value: &mut String, label: &str, hint: &str) {
+    ui.label(label);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if tool(ui, "folder", "选择文件")
+                && let Some(file) = rfd::FileDialog::new().pick_file()
+            {
+                *value = file.to_string_lossy().into_owned()
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                editor(ui, value, hint, false)
+            });
+        });
+    });
+}
+impl App {
+    fn start_page(&mut self, ui: &mut Ui) {
+        let width = (ui.available_width() - 32.).clamp(300., 450.);
+        let height = ui.available_height();
+        let margin = ((ui.available_width() - width) * 0.5).max(0.);
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(((height - if self.auth == 2 { 590. } else { 430. }) * 0.38).max(5.));
+            ui.horizontal_top(|ui| {
+                ui.add_space(margin);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 9.;
+                    ui.horizontal(|ui| {
+                        icons::mark(ui, "server", 22., MUTED);
+                        ui.label(RichText::new("新建 SSH 连接").size(21.).strong());
+                    });
+                    ui.add_space(8.);
+                    let h = &mut self.draft;
+                    ui.label("名称");
+                    editor(ui, &mut h.name, "可选，默认使用主机地址", false);
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(width - 106.);
+                            ui.label("主机地址");
+                            editor(ui, &mut h.addr, "IP 地址或域名", false);
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(96.);
+                            ui.label("端口");
+                            ui.add_sized([96., 35.], DragValue::new(&mut h.port).range(1..=65535));
+                        });
+                    });
+                    ui.label("用户名");
+                    editor(ui, &mut h.user, "SSH 登录用户", false);
+                    ui.add_space(4.);
+                    ui.horizontal(|ui| {
+                        for (i, title) in ["密码", "私钥", "OpenSSH 证书"].iter().enumerate()
+                        {
+                            if ui.selectable_value(&mut self.auth, i, *title).changed() {
+                                h.password.zeroize();
+                            }
+                        }
+                    });
+                    if self.auth != 0 {
+                        path_field(ui, &mut h.keyfile, "本地私钥", "选择私钥文件");
+                    }
+                    if self.auth == 2 {
+                        path_field(ui, &mut h.certificate, "用户证书", "选择对应的 *-cert.pub");
+                    }
+                    editor(
+                        ui,
+                        &mut h.password,
+                        if self.auth == 0 {
+                            "密码"
+                        } else {
+                            "私钥口令（可选）"
+                        },
+                        true,
+                    );
+                    let protected = self.vault.as_ref().unwrap().protected();
+                    ui.horizontal(|ui| {
+                        icons::mark(
+                            ui,
+                            if protected { "shield-check" } else { "lock" },
+                            15.,
+                            MUTED,
+                        );
+                        if protected {
+                            ui.weak("主密码保护已开启");
+                        } else {
+                            ui.weak("凭据将以明文保存");
+                            if ui.link("设置主密码").clicked() {
+                                self.settings(Page::Security);
+                            }
+                        }
+                    });
+                    ui.add_space(4.);
+                    ui.horizontal(|ui| {
+                        if primary(ui, "保存并连接") {
+                            self.save_draft(true);
+                        }
+                        if ui.add_sized([84., 36.], Button::new("仅保存")).clicked() {
+                            self.save_draft(false);
+                        }
+                    });
+                });
+            });
+        });
+    }
+    fn save_draft(&mut self, connect: bool) {
+        let mut h = self.draft.clone();
+        let i = match self.persist_host(&mut h, self.auth, None) {
+            Ok(i) => i,
+            Err(e) => {
+                self.notice = e.to_string();
+                return;
+            }
+        };
+        self.draft = Host::default();
+        self.draft.port = 22;
+        self.filter.clear();
+        self.notice.clear();
+        if connect {
+            self.connect(i);
+        }
+    }
+}
+
+fn directory_footer(ui: &mut Ui, l: &Listing, usage: Option<&remote::Usage>, pending: bool) {
+    ui.separator();
+    ui.spacing_mut().item_spacing.y = 4.;
+    let dirs = l.entries.iter().filter(|e| e.dir).count();
+    let links = l.entries.iter().filter(|e| e.link).count();
+    let files = l.entries.len() - dirs - links;
+    let mut count = format!("{files} 个文件    {dirs} 个文件夹");
+    if links != 0 {
+        count.push_str(&format!("    {links} 个链接"));
+    }
+    ui.label(RichText::new(count).color(MUTED).size(12.))
+        .on_hover_text("仅统计本层");
+    ui.horizontal(|ui| {
+        icons::mark(ui, "hard-drive", 15., MUTED);
+        if let Some(u) = usage {
+            let ratio = u.bytes as f64 / u.total as f64;
+            let pct = if ratio > 0. && ratio < 0.001 {
+                "<0.1%".to_string()
+            } else {
+                format!("{:.1}%", ratio * 100.)
+            };
+            ui.label(
+                RichText::new(format!(
+                    "目录占用 {}{}",
+                    if u.partial { "至少 " } else { "" },
+                    size(u.bytes)
+                ))
+                .size(13.),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("占分区 {pct}"))
+                        .size(12.)
+                        .color(ACCENT),
+                )
+                .on_hover_text(format!(
+                    "所在分区总容量 {}，包含同分区子目录",
+                    size(u.total)
+                ));
+            });
+        } else {
+            ui.weak(if pending {
+                "正在统计目录占用…"
+            } else {
+                "目录占用不可用"
+            });
+        }
+    });
+    if let Some(u) = usage {
+        ui.add(
+            ProgressBar::new((u.bytes as f32 / u.total as f32).min(1.))
+                .desired_height(4.)
+                .fill(ACCENT),
+        );
+    }
+}
+
+// Windows OLE drags don't produce ordinary pointer-move events in winit.
+fn drop_position(ctx: &Context) -> Option<Pos2> {
+    #[cfg(windows)]
+    if let Some(window) = ctx.input(|i| i.viewport().inner_rect) {
+        let mut p = windows_sys::Win32::Foundation::POINT::default();
+        // SAFETY: GetCursorPos writes one POINT to this live stack slot.
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) } != 0 {
+            return Some(
+                Pos2::ZERO + vec2(p.x as f32, p.y as f32) / ctx.pixels_per_point()
+                    - window.min.to_vec2(),
+            );
+        }
+    }
+    ctx.input(|i| i.pointer.latest_pos())
+}
+fn file_drop(ui: &Ui, rect: Rect, cwd: &str, busy: bool) -> Option<Vec<PathBuf>> {
+    let (hover, dropped) = ui.input(|i| {
+        (
+            !i.raw.hovered_files.is_empty(),
+            !i.raw.dropped_files.is_empty(),
+        )
+    });
+    if !hover && !dropped {
+        return None;
+    }
+    let over = drop_position(ui.ctx()).is_some_and(|p| rect.contains(p));
+    if hover {
+        let pen = ui.painter_at(rect);
+        pen.rect_filled(rect, 6., PANEL.gamma_multiply(0.94));
+        let color = if busy {
+            WARN
+        } else if over {
+            ACCENT
+        } else {
+            MUTED
+        };
+        pen.rect_stroke(rect, 6., Stroke::new(1.5, color), StrokeKind::Inside);
+        let center = rect.center();
+        icons::draw(&pen, "upload", center - vec2(0., 36.), 26., color);
+        pen.text(
+            center,
+            Align2::CENTER_CENTER,
+            if busy {
+                "请等待当前文件操作完成"
+            } else if over {
+                "松开以上传到当前目录"
+            } else {
+                "拖到此处上传文件或文件夹"
+            },
+            FontId::proportional(15.),
+            color,
+        );
+        pen.text(
+            center + vec2(0., 26.),
+            Align2::CENTER_CENTER,
+            cwd,
+            FontId::monospace(12.),
+            MUTED,
+        );
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
+    if !over || !dropped {
+        return None;
+    }
+    let paths: Vec<_> = ui.input_mut(|i| {
+        std::mem::take(&mut i.raw.dropped_files)
+            .into_iter()
+            .map(|f| f.path().to_owned())
+            .collect()
+    });
+    (!paths.is_empty()).then_some(paths)
+}
+
+#[test]
+fn drop_only_into_file_panel() {
+    #[derive(Debug)]
+    struct Local(PathBuf);
+    impl DroppedFile for Local {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            panic!("read on the UI thread")
+        }
+    }
+    let ctx = Context::default();
+    let rect = Rect::from_min_max(pos2(500., 20.), pos2(800., 600.));
+    for x in [100., 620.] {
+        let input = RawInput {
+            events: vec![Event::PointerMoved(pos2(x, 120.))],
+            dropped_files: vec![
+                std::sync::Arc::new(Local("one.txt".into())),
+                std::sync::Arc::new(Local("folder".into())),
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let dropped = file_drop(ui, rect, "/demo", false);
+            if x < 500. {
+                assert!(dropped.is_none());
+            } else {
+                assert_eq!(
+                    dropped.unwrap(),
+                    vec![PathBuf::from("one.txt"), PathBuf::from("folder")]
+                );
+            }
+        });
+        out.textures_delta.clear();
+    }
+}

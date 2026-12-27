@@ -1,0 +1,6 @@
+/target/
+/AgentShell.exe
+/vault.json
+.env
+*.pem
+*.key
