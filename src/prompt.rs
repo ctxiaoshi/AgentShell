@@ -64,7 +64,7 @@ impl Options {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Prompt {
     pub who: String,
     pub path: String,
@@ -118,22 +118,43 @@ impl Prompt {
 
 // Only consume exit codes a shell already emits. Never run "echo $?" in the user's session.
 #[derive(Default)]
-pub struct ShellSignals(pub Option<i32>);
+pub struct ShellSignals {
+    pub exit: Option<i32>,
+    pub erased_history: bool,
+}
 impl vt100::Callbacks for ShellSignals {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        first: Option<u8>,
+        _: Option<u8>,
+        params: &[&[u16]],
+        code: char,
+    ) {
+        // vt100 implements ED 0-2, but forwards ED 3 (erase saved lines) here.
+        // Replace only the saved lines, at exactly this point in the SSH stream.
+        if code == 'J' && first.is_none() && params == [&[3]] && !screen.alternate_screen() {
+            let (rows, cols) = screen.size();
+            let mut fresh = vt100::Parser::new(rows, cols, 1500);
+            fresh.process(&screen.state_formatted());
+            std::mem::swap(screen, fresh.screen_mut());
+            self.erased_history = true;
+        }
+    }
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
         if let [b"133" | b"633", b"D", code, ..] = params {
-            self.0 = std::str::from_utf8(code).ok().and_then(|v| v.parse().ok());
+            self.exit = std::str::from_utf8(code).ok().and_then(|v| v.parse().ok());
         }
     }
 }
 
-#[derive(Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct Project {
     pub branch: String,
     pub changed: bool,
     pub version: String,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Metrics {
     pub elapsed: Option<Duration>,
     pub exit: Option<i32>,

@@ -11,7 +11,7 @@ const GOLD: Color32 = Color32::from_rgb(249, 207, 111);
 const BLUE: Color32 = Color32::from_rgb(113, 183, 255);
 use crate::markdown::{self, Part};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 type ResultTx = tokio::sync::oneshot::Sender<Option<String>>;
@@ -84,20 +84,28 @@ impl Selection {
         &mut self,
         ui: &Ui,
         response: &Response,
-        rect: Rect,
+        layout: &[GridRow],
         screen: &vt100::Screen,
         cell: f32,
-        line: f32,
     ) {
         if !(response.dragged_by(PointerButton::Primary)
             || response.drag_stopped_by(PointerButton::Primary))
         {
             return;
         }
-        let (rows, cols) = screen.size();
+        let (_, cols) = screen.size();
         let locate = |p: Pos2| {
-            let row = (((p.y - rect.top()) / line).floor() as u16).min(rows - 1);
-            let mut col = (((p.x - rect.left()) / cell).round() as u16).min(cols);
+            let row = layout.partition_point(|r| r.top <= p.y).saturating_sub(1);
+            let origin = &layout[row];
+            let row = row as u16;
+            let mut col = if p.y < origin.start.y {
+                0
+            } else {
+                origin
+                    .col
+                    .saturating_add(((p.x - origin.start.x) / cell).round() as u16)
+                    .min(cols)
+            };
             if screen
                 .cell(row, col)
                 .is_some_and(|v| v.is_wide_continuation())
@@ -115,12 +123,43 @@ impl Selection {
         }
     }
 }
+// Preserve the prompt that accompanied a submission. A later cd or command
+// result must not change the path, branch or timing on earlier rows.
+struct Echo {
+    text: String,
+    prefix: usize,
+    col: u16,
+    shell: crate::prompt::Prompt,
+    metrics: crate::prompt::Metrics,
+}
+struct Grid {
+    rect: Rect,
+    layout: Vec<GridRow>,
+}
+struct GridRow {
+    top: f32,
+    start: Pos2,
+    col: u16,
+    prefix: usize,
+}
+
+// Match actual submitted lines, not arbitrary program output resembling a prompt.
+// Consume equal commands in order, including when a row moves into scrollback.
+#[derive(Default)]
+struct Echoes<'a>(HashMap<&'a str, VecDeque<&'a Echo>>);
+impl<'a> Echoes<'a> {
+    fn take(&mut self, line: &str) -> Option<&'a Echo> {
+        self.0.get_mut(line.trim_end())?.pop_front()
+    }
+}
 pub struct Terminal {
     selection: Selection,
     pub paths: crate::completion::Completer,
     vt: Parser<crate::prompt::ShellSignals>,
     pub options: crate::prompt::Options,
     pub decoration: crate::prompt::Session,
+    echoes: VecDeque<Echo>,
+    echo_pending: bool,
     parts: VecDeque<Part>,
     back: String,
     dirty: bool,
@@ -243,6 +282,8 @@ impl Default for Terminal {
             vt: Parser::new_with_callbacks(30, 90, 1500, Default::default()),
             options: Default::default(),
             decoration: Default::default(),
+            echoes: Default::default(),
+            echo_pending: false,
             line: String::new(),
             refs: vec![],
             anchor: Pos2::ZERO,
@@ -263,6 +304,9 @@ impl Terminal {
         self.selection.grid = None;
         self.paths.reset();
         self.vt.process(data);
+        if std::mem::take(&mut self.vt.callbacks_mut().erased_history) {
+            self.clear_history();
+        }
         self.dirty = true;
         let s = self.vt.screen();
         let (r, c) = s.cursor_position();
@@ -271,8 +315,11 @@ impl Terminal {
             .nth(r.into())
             .unwrap_or_default();
         self.pending = !prompt(&row);
+        if !self.pending || data.contains(&b'\n') || s.alternate_screen() {
+            self.echo_pending = false;
+        }
         if !self.pending && !s.alternate_screen() && crate::prompt::Prompt::parse(&row).is_some() {
-            self.decoration.finish(self.vt.callbacks().0);
+            self.decoration.finish(self.vt.callbacks().exit);
         }
         if let Some(run) = &mut self.running {
             run.capture.process(data);
@@ -369,12 +416,24 @@ impl Terminal {
         if self.busy || self.vt.screen().alternate_screen() {
             return;
         }
+        self.clear_display();
+    }
+    fn clear_display(&mut self) {
         let last = self.prompt_line();
+        let modes = self.vt.screen().input_mode_formatted();
         let (r, c) = self.dimensions();
         self.vt = Parser::new_with_callbacks(r, c, 1500, Default::default());
+        self.vt.process(&modes);
         self.vt.process(last.as_bytes());
+        self.clear_history();
+    }
+    fn clear_history(&mut self) {
         self.back.clear();
-        self.parts.clear();
+        // Do not strand an AI approval if the remote sends ED 3 asynchronously.
+        let keep = if self.offer.is_some() { 2 } else { 0 };
+        self.parts.drain(..self.parts.len().saturating_sub(keep));
+        self.echoes.clear();
+        self.echo_pending = false;
         self.selection = Selection::default();
         self.dirty = true;
     }
@@ -389,6 +448,7 @@ impl Terminal {
                 body = prefix.trim_end().into();
             }
         } else {
+            self.record_prompt(&last, question);
             body.push_str(question)
         }
         if !body.is_empty() {
@@ -456,9 +516,8 @@ impl Terminal {
             return;
         }
         *status = "已发送至终端";
-        self.decoration.start();
-        self.vt.callbacks_mut().0 = None;
-        self.pending = true;
+        let command = cmd.clone();
+        self.submitted(&prompt, &command);
         self.running = Some(Run {
             prompt,
             capture: Parser::new(180, self.dimensions().1, 0),
@@ -525,17 +584,48 @@ impl Terminal {
         self.cursor_target = Some(self.line.chars().count());
     }
     pub fn execute(&mut self, tx: &Sender) {
-        if !self.line.trim().is_empty() {
+        let command = std::mem::take(&mut self.line);
+        self.submitted(&self.prompt_line(), &command);
+        if !command.trim().is_empty() {
             if self.history.len() >= 100 {
                 self.history.remove(0);
             }
-            self.history.push(self.line.clone());
-            self.decoration.start();
-            self.vt.callbacks_mut().0 = None;
+            self.history.push(command.clone());
         }
-        let _ = tx.send(Request::Data(format!("{}\r", self.line).into_bytes()));
-        self.pending = true;
+        let _ = tx.send(Request::Data(format!("{command}\r").into_bytes()));
         self.reset_line();
+    }
+    fn submitted(&mut self, prompt: &str, command: &str) {
+        // Some terminfo entries only send ED 2, which leaves scrollback intact.
+        if command.trim() == "clear" && !self.direct() {
+            self.clear_display();
+        }
+        self.echo_pending = self.record_prompt(prompt, command);
+        if !command.trim().is_empty() {
+            self.decoration.start();
+            self.vt.callbacks_mut().exit = None;
+        }
+        self.pending = true;
+    }
+    fn record_prompt(&mut self, prefix: &str, command: &str) -> bool {
+        let Some(shell) = self.styled_prompt() else {
+            return false;
+        };
+        if command.len() > 8192 {
+            return false;
+        }
+        if self.echoes.len() == 1500 {
+            self.echoes.pop_front();
+        }
+        let col = self.vt.screen().cursor_position().1;
+        self.echoes.push_back(Echo {
+            text: format!("{prefix}{command}"),
+            prefix: prefix.len(),
+            col,
+            shell,
+            metrics: self.decoration.metrics.clone(),
+        });
+        true
     }
     fn styled_prompt(&self) -> Option<crate::prompt::Prompt> {
         let s = self.vt.screen();
@@ -577,6 +667,133 @@ impl Terminal {
                 .filter(|v| !v.is_empty() && ai::redact(s) == *s)
         })
     }
+    fn transcript_rows(&self, ui: &mut Ui, body: &str, line: f32, echoes: &mut Echoes<'_>) {
+        let plain = |ui: &mut Ui, s: &str| {
+            if !s.is_empty() {
+                markdown::shell(ui, s, self.size, &self.commands);
+            }
+        };
+        if echoes.0.is_empty() {
+            plain(ui, body);
+            return;
+        }
+        let mut from = 0;
+        let mut offset = 0;
+        for row in body.split_inclusive('\n') {
+            let start = offset;
+            offset += row.len();
+            let Some(echo) = echoes.take(row) else {
+                continue;
+            };
+            plain(ui, &body[from..start]);
+            from = offset;
+            let bounds = ui.available_rect_before_wrap();
+            let at = self.options.paint(
+                ui.painter(),
+                bounds,
+                self.size,
+                line,
+                &echo.shell,
+                &echo.metrics,
+            );
+            let mut text =
+                ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(at, bounds.max)));
+            let cmd = &echo.text[echo.prefix..];
+            if !cmd.is_empty() {
+                text.add(
+                    Label::new(self.commands.job(cmd, self.size))
+                        .wrap()
+                        .selectable(true),
+                );
+            }
+            let bottom = (at.y + line).max(text.min_rect().bottom());
+            ui.advance_cursor_after_rect(Rect::from_min_max(
+                bounds.min,
+                pos2(bounds.right(), bottom),
+            ));
+        }
+        plain(ui, &body[from..]);
+    }
+
+    // Transform the presentation coordinates only. The VT cells keep their
+    // original columns for selection, copying and the model's plain transcript.
+    fn layout_rows(
+        &self,
+        ui: &Ui,
+        bounds: Rect,
+        cell: Vec2,
+        echoes: &mut Echoes<'_>,
+        live_prompt: bool,
+    ) -> Grid {
+        let s = self.vt.screen();
+        let (rows, cols) = s.size();
+        let (cursor, _) = s.cursor_position();
+        let mut layout = Vec::with_capacity(rows as usize);
+        let mut top = bounds.top();
+        let mut bottom = top;
+        for (y, row) in s.rows(0, cols).enumerate() {
+            let current = y == cursor as usize;
+            let mut start = pos2(bounds.left(), top);
+            let mut col = 0;
+            let mut prefix = 0;
+            if !(s.alternate_screen() || current && live_prompt) {
+                let echo = if current && self.echo_pending && self.options.styled() {
+                    self.echoes
+                        .back()
+                        .filter(|e| row.len() >= e.prefix && e.text.starts_with(&row))
+                } else {
+                    echoes.take(&row).or_else(|| {
+                        if !s.row_wrapped(y as u16) || !self.options.styled() {
+                            return None;
+                        }
+                        self.echoes
+                            .iter()
+                            .rev()
+                            .find(|e| row.len() >= e.prefix && e.text.starts_with(&row))
+                    })
+                };
+                if let Some(echo) = echo {
+                    start = self.options.paint(
+                        ui.painter(),
+                        Rect::from_min_max(start, bounds.max),
+                        self.size,
+                        cell.y,
+                        &echo.shell,
+                        &echo.metrics,
+                    );
+                    col = echo.col;
+                    prefix = echo.prefix;
+                    // Keep every cell of a long command visible in single-line themes.
+                    let room = ((bounds.right() - start.x) / cell.x).floor() as u16;
+                    if (col.saturating_add(room)..cols).any(|x| {
+                        s.cell(y as u16, x)
+                            .is_some_and(|c| c.has_contents() || c.is_wide_continuation())
+                    }) {
+                        start = pos2(bounds.left(), start.y + cell.y);
+                    }
+                }
+            }
+            layout.push(GridRow {
+                top,
+                start,
+                col,
+                prefix,
+            });
+            top = start.y + cell.y;
+            if current || !row.is_empty() {
+                bottom = top;
+            }
+        }
+        if live_prompt {
+            bottom += (self.options.rows() - 1) as f32 * cell.y;
+        }
+        let rect = if s.alternate_screen() {
+            bounds
+        } else {
+            Rect::from_min_max(bounds.min, pos2(bounds.right(), bottom))
+        };
+        Grid { rect, layout }
+    }
     pub fn show(&mut self, ui: &mut Ui, tx: &Sender, active: bool) -> Option<Action> {
         self.commands.mark_unknown = self.options.styled();
         let rect = ui.available_rect_before_wrap();
@@ -609,9 +826,20 @@ impl Terminal {
             ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
         }
         if self.vt.screen().alternate_screen() {
-            return self.grid(ui, tx, active, vec2(cell, line), rect, None);
+            let grid = self.layout_rows(ui, rect, vec2(cell, line), &mut Echoes::default(), false);
+            return self.grid(ui, tx, active, vec2(cell, line), grid, None);
         }
         let shell = self.styled_prompt();
+        if active
+            && !self.busy
+            && !self.direct()
+            && !self.composing
+            && !self.picking
+            && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::L))
+        {
+            self.clear();
+            self.focus = true;
+        }
         let path = shell
             .as_ref()
             .filter(|_| self.options.project)
@@ -630,10 +858,20 @@ impl Terminal {
             .show(ui, |ui| {
                 ui.set_width((rect.width() - 12.).max(80.));
                 ui.spacing_mut().item_spacing.y = 3.;
+                let mut echoes = Echoes::default();
+                if self.options.styled() {
+                    for echo in &self.echoes {
+                        echoes
+                            .0
+                            .entry(echo.text.trim_end())
+                            .or_default()
+                            .push_back(echo);
+                    }
+                }
                 let mut parts = self.parts.iter().peekable();
                 while let Some(part) = parts.next() {
                     match part {
-                        Part::Shell(text) => markdown::shell(ui, text, self.size, &self.commands),
+                        Part::Shell(text) => self.transcript_rows(ui, text, line, &mut echoes),
                         Part::Reply(body) => {
                             let cmd = if let Some(Part::Command(s, state)) = parts.peek() {
                                 let pair = Some((s.as_str(), *state));
@@ -652,23 +890,14 @@ impl Terminal {
                     }
                 }
                 if !self.back.is_empty() {
-                    markdown::shell(ui, &self.back, self.size, &self.commands);
+                    self.transcript_rows(ui, &self.back, line, &mut echoes);
                 }
-                let s = self.vt.screen();
-                let visible =
-                    (s.cursor_position().0 as usize + 1).max(s.contents().lines().count());
-                let live = Rect::from_min_size(
-                    ui.available_rect_before_wrap().min,
-                    vec2(
-                        ui.available_width(),
-                        (visible
-                            + if shell.is_some() {
-                                self.options.rows() - 1
-                            } else {
-                                0
-                            }) as f32
-                            * line,
-                    ),
+                let live = self.layout_rows(
+                    ui,
+                    ui.available_rect_before_wrap(),
+                    vec2(cell, line),
+                    &mut echoes,
+                    shell.is_some(),
                 );
                 action = self.grid(ui, tx, active, vec2(cell, line), live, shell.as_ref());
             });
@@ -683,7 +912,7 @@ impl Terminal {
         tx: &Sender,
         active: bool,
         cell_size: Vec2,
-        rect: Rect,
+        Grid { rect, layout }: Grid,
         shell: Option<&crate::prompt::Prompt>,
     ) -> Option<Action> {
         let (cell_width, line_height) = (cell_size.x, cell_size.y);
@@ -691,28 +920,49 @@ impl Terminal {
         let response = ui
             .allocate_rect(rect, Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::Text);
-        self.selection.drag(
-            ui,
-            &response,
-            rect,
-            self.vt.screen(),
-            cell_width,
-            line_height,
-        );
+        self.selection
+            .drag(ui, &response, &layout, self.vt.screen(), cell_width);
         if active && response.clicked() {
             self.focus = true
         }
         let raw = self.direct();
         let s = self.vt.screen();
         let pen = ui.painter_at(rect);
-        let point = |r: u16, c: u16| rect.min + vec2(c as f32 * cell_width, r as f32 * line_height);
+        let point = |r: u16, c: u16| {
+            let row = &layout[r as usize];
+            row.start + vec2(c.saturating_sub(row.col) as f32 * cell_width, 0.)
+        };
         let (r, c) = s.cursor_position();
+        let mut waiting_for_echo = false;
         for (y, row) in s.rows(0, cols).enumerate() {
             if y == r as usize && shell.is_some() {
                 continue;
             }
             let mut colors = Vec::new();
-            if !s.alternate_screen()
+            let origin = &layout[y];
+            // Keep the submitted command visible while the SSH echo is in flight.
+            // Replace it with the real cells as soon as the full echo arrives.
+            if y == r as usize
+                && self.echo_pending
+                && origin.prefix != 0
+                && let Some(echo) = self.echoes.back()
+                && row.len() < echo.text.len()
+            {
+                let job = self.commands.job(&echo.text[echo.prefix..], self.size);
+                pen.galley(
+                    origin.start,
+                    ui.fonts_mut(|fonts| fonts.layout_job(job)),
+                    INK,
+                );
+                waiting_for_echo = true;
+                continue;
+            }
+            if origin.prefix != 0 {
+                self.commands
+                    .spans(row.get(origin.prefix..).unwrap_or_default(), |w, color| {
+                        colors.extend(std::iter::repeat_n(color, w.chars().count()))
+                    });
+            } else if !s.alternate_screen()
                 && let Some(end) = crate::commands::prompt_end(&row)
             {
                 colors.resize(row[..end].chars().count(), ACCENT);
@@ -721,7 +971,7 @@ impl Terminal {
                 });
             }
             let mut chars = colors.into_iter();
-            for x in 0..cols {
+            for x in origin.col..cols {
                 let Some(cell) = s.cell(y as u16, x) else {
                     continue;
                 };
@@ -781,7 +1031,7 @@ impl Terminal {
         };
         if raw || self.busy {
             self.paths.reset();
-            if !s.hide_cursor() {
+            if !s.hide_cursor() && !waiting_for_echo {
                 pen.rect_filled(
                     Rect::from_min_size(pos, vec2(2., self.size + 2.)),
                     0.,
@@ -1172,9 +1422,31 @@ fn select_copy_paste_and_complete() {
             .any(|c| matches!(c, ViewportCommand::RequestPaste))
     }));
     frame(&mut t, mouse(r, PointerButton::Secondary, false));
+    t.options.style = crate::prompt::Style::Powerline;
+    t.line = "hello".into();
+    t.execute(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Request::Resize(..))));
+    assert!(matches!(rx.try_recv(), Ok(Request::Data(bytes)) if bytes == b"hello\r"));
+    t.output(b"hello\r\ndev@box:~/app$ ");
+    frame(&mut t, vec![]);
+    // The command is on the third visual row, but the second VT row.
+    let a = pos2(17., 50.);
+    let b = pos2(58., 50.);
+    frame(&mut t, mouse(a, PointerButton::Primary, true));
+    frame(&mut t, vec![Event::PointerMoved(b)]);
+    frame(&mut t, mouse(b, PointerButton::Primary, false));
+    let out = frame(&mut t, mouse(r, PointerButton::Secondary, true));
+    assert!(
+        out.platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, OutputCommand::CopyText(s) if s == "hello")),
+        "{:?}",
+        out.platform_output.commands
+    );
+    frame(&mut t, mouse(r, PointerButton::Secondary, false));
     frame(&mut t, vec![Event::Paste("cat ./re".into())]);
     assert_eq!(t.line, "cat ./re");
-    assert!(matches!(rx.try_recv(), Ok(Request::Resize(..))));
     assert!(matches!(rx.try_recv(),Ok(Request::Suggest(dir,true)) if dir=="~/app/./"));
     t.paths.receive(
         "~/app/./".into(),
@@ -1362,8 +1634,113 @@ fn themed_prompt_preserves_pty_and_history() {
     frame(&mut t, vec![]);
     assert!(matches!(rx.try_recv(), Ok(Request::Project(_, dir)) if dir == "~/app"));
     assert!(rx.try_recv().is_err());
+    t.line = "unsent".into();
+    frame(
+        &mut t,
+        vec![Event::Key {
+            key: Key::L,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        }],
+    );
+    assert_eq!(t.line, "unsent");
+    assert_eq!(t.context(4096).trim_end(), "dev@host:~/app$");
+    assert!(rx.try_recv().is_err());
+    t.reset_line();
     t.output(b"sudo pwd\r\nPassword: ");
     assert!(t.styled_prompt().is_none());
     t.output(b"\x1b[?1049hdev@host:~$ ");
     assert!(t.direct() && t.styled_prompt().is_none());
+}
+
+#[test]
+fn clear_removes_scrollback_and_ai_but_keeps_shell_and_recall() {
+    let mut t = Terminal::default();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    t.options.style = crate::prompt::Style::Powerline;
+    t.output(b"old text\r\ndev@box:~$ ");
+    t.answer("question", "old reply");
+    t.output("older\r\n".repeat(50).as_bytes());
+    t.output(b"\x1b[?2004hdev@box:~$ ");
+    assert!(t.context(16384).contains("old reply") && !t.back.is_empty());
+    t.line = "clear".into();
+    t.execute(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Request::Data(bytes)) if bytes == b"clear\r"));
+    t.output(b"clear\r\n\x1b[H\x1b[2Jdev@box:~$ ");
+    assert_eq!(t.context(16384).trim_end(), "dev@box:~$");
+    assert!(t.parts.is_empty() && t.back.is_empty() && t.styled_prompt().is_some());
+    assert!(t.vt.screen().bracketed_paste());
+    t.recall(0);
+    assert_eq!(t.line, "clear");
+    t.line = "clear && pwd".into();
+    t.execute(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Request::Data(bytes)) if bytes == b"clear && pwd\r"));
+}
+
+#[test]
+fn erase_saved_lines_respects_alternate_screen_and_ssh_chunk_boundaries() {
+    let mut t = Terminal::default();
+    t.output(b"dev@box:~$ ");
+    t.answer("test", "retained");
+    t.output("before\r\n".repeat(50).as_bytes());
+    t.output(b"\x1b[?1049h\x1b[H\x1b[2J\x1b[3J\x1b[?1049l");
+    assert!(t.context(16384).contains("retained") && !t.back.is_empty());
+    t.output(b"\x1b[H\x1b[2Jvisible\x1b[3");
+    t.output(b"J after\r\ndev@box:~$ ");
+    assert_eq!(t.context(16384).trim_end(), "visible after\ndev@box:~$");
+    assert!(t.parts.is_empty() && t.back.is_empty() && !t.pending);
+}
+
+#[test]
+fn submitted_prompts_keep_their_own_metrics_on_screen_in_scrollback_and_around_ai() {
+    let ctx = Context::default();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut t = Terminal::default();
+    t.options.style = crate::prompt::Style::Powerline;
+    t.output(b"dev@box:~/app$ ");
+    let frame = |t: &mut Terminal| {
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 500.))),
+                ..Default::default()
+            },
+            |ui| {
+                t.show(ui, &tx, true);
+            },
+        );
+        let mut rendered = Vec::new();
+        for shape in &out.shapes {
+            if let Shape::Text(s) = &shape.shape {
+                rendered.push(s.galley.job.text.clone());
+            }
+        }
+        out.textures_delta.clear();
+        rendered
+    };
+    frame(&mut t);
+    for ms in [123, 456] {
+        t.decoration.metrics.elapsed = Some(Duration::from_millis(ms));
+        t.line = "pwd".into();
+        t.execute(&tx);
+        assert!(frame(&mut t).contains(&format!("{ms}ms")));
+        t.output(b"pwd\r\n/home/dev/app\r\ndev@box:~/app$ ");
+    }
+    let check = |rendered: Vec<String>| {
+        let timings = rendered
+            .iter()
+            .filter(|s| matches!(s.as_str(), "123ms" | "456ms"))
+            .collect::<Vec<_>>();
+        assert_eq!(timings, ["123ms", "456ms"], "{rendered:?}");
+    };
+    check(frame(&mut t));
+    t.output("more\r\n".repeat(32).as_bytes());
+    t.output(b"dev@box:~/app$ ");
+    check(frame(&mut t));
+    t.answer("question", "reply");
+    check(frame(&mut t));
+    let raw = t.context(16384);
+    assert_eq!(raw.matches("dev@box:~/app$ pwd").count(), 2);
+    assert!(!raw.contains("123ms") && raw.contains("reply"));
 }
