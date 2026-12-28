@@ -102,9 +102,6 @@ impl App {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("AgentShell").size(17.).strong());
-                    ui.add_space(10.);
-                    ui.separator();
                     if tool(
                         ui,
                         if self.hide_hosts {
