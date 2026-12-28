@@ -102,7 +102,6 @@ impl App {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    icons::logo(ui, 27.);
                     ui.label(RichText::new("AgentShell").size(17.).strong());
                     ui.add_space(10.);
                     ui.separator();
