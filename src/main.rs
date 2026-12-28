@@ -127,6 +127,7 @@ enum Dialog {
 struct Session {
     tab: u64,
     files_open: bool,
+    open_requested: Option<Instant>,
     dialog: Option<Dialog>,
     notice: String,
     conn: Option<Connection>,
@@ -186,6 +187,30 @@ impl Session {
             .to_string();
         self.job(Job::List(p, false));
     }
+    fn set_files_open(&mut self, open: bool) {
+        self.files_open = open;
+        self.open_requested = open.then(Instant::now);
+        self.try_open_directory();
+    }
+    fn try_open_directory(&mut self) {
+        let Some(since) = self.open_requested else {
+            return;
+        };
+        if !self.ready || self.working {
+            return;
+        }
+        // Ready can arrive before the first prompt, or the user may have just
+        // submitted cd. Never wait indefinitely for a nonstandard shell.
+        if self.term.direct() && since.elapsed() < Duration::from_millis(750) {
+            return;
+        }
+        self.open_requested = None;
+        if let Some(dir) = self.term.directory() {
+            self.job(Job::List(dir.to_owned(), false));
+        } else {
+            self.refresh();
+        }
+    }
     fn pump(&mut self) {
         for _ in 0..64 {
             let Some(c) = &mut self.conn else { break };
@@ -197,7 +222,7 @@ impl Session {
                     let (r, c) = self.term.dimensions();
                     self.request(Request::Resize(c, r));
                     if self.files_open {
-                        self.refresh()
+                        self.open_requested = Some(Instant::now());
                     }
                 }
                 Message::Commands(names) => self.term.commands = names,
@@ -270,6 +295,7 @@ impl Session {
             }
         }
         self.term.tick();
+        self.try_open_directory();
     }
 }
 struct App {

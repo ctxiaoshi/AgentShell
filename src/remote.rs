@@ -675,3 +675,65 @@ async fn ai_messages_and_commands_return_to_their_own_tab() -> Result<()> {
     assert!(app.background[0].term.context(4096).contains("reply-alpha"));
     Ok(())
 }
+
+#[tokio::test]
+async fn opening_follows_the_prompt_but_refresh_keeps_the_browsed_directory() -> Result<()> {
+    let (send, mut requests) = mpsc::unbounded_channel();
+    let (events, rx) = mpsc::channel(8);
+    let mut s = crate::Session {
+        conn: Some(Connection {
+            send,
+            events: rx,
+            task: tokio::spawn(async {}),
+        }),
+        ..Default::default()
+    };
+    s.set_files_open(true);
+    events.send(Event::Ready).await.unwrap();
+    s.pump();
+    assert!(matches!(requests.try_recv(), Ok(Request::Resize(..))));
+    assert!(requests.try_recv().is_err());
+    events
+        .send(Event::Output(b"dev@box:/srv/first$ ".to_vec()))
+        .await
+        .unwrap();
+    s.pump();
+    assert!(
+        matches!(requests.try_recv(),Ok(Request::Files(Job::List(p,false))) if p=="/srv/first")
+    );
+    let listing = |p: &str| {
+        Event::Files(Change::Listed(
+            files::Listing {
+                path: p.into(),
+                entries: vec![],
+            },
+            false,
+        ))
+    };
+    events.send(listing("/srv/first")).await.unwrap();
+    s.pump();
+    assert!(matches!(requests.try_recv(), Ok(Request::Usage(_))));
+    s.job(Job::List("/manual".into(), false));
+    assert!(matches!(requests.try_recv(),Ok(Request::Files(Job::List(p,false))) if p=="/manual"));
+    events.send(listing("/manual")).await.unwrap();
+    events
+        .send(Event::Output(
+            b"cd /srv/second\r\ndev@box:/srv/second$ ".to_vec(),
+        ))
+        .await
+        .unwrap();
+    s.pump();
+    assert!(matches!(requests.try_recv(), Ok(Request::Usage(_))));
+    assert!(requests.try_recv().is_err());
+    s.refresh();
+    assert!(matches!(requests.try_recv(),Ok(Request::Files(Job::List(p,false))) if p=="/manual"));
+    s.set_files_open(false);
+    s.set_files_open(true);
+    events.send(listing("/manual")).await.unwrap();
+    s.pump();
+    assert!(matches!(requests.try_recv(), Ok(Request::Usage(_))));
+    assert!(
+        matches!(requests.try_recv(),Ok(Request::Files(Job::List(p,false))) if p=="/srv/second")
+    );
+    Ok(())
+}

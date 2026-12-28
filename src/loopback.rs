@@ -817,14 +817,24 @@ async fn simultaneous_tabs_keep_ssh_and_sftp_isolated() -> Result<()> {
         }
         for (id, name) in [(0, "alpha"), (1, "beta")] {
             app.connect(id);
-            app.sess.files_open = id == 0;
             app.sess.term.line = format!("draft-{name}");
-            app.sess.job(Job::List(format!("/demo/{name}"), false));
             app.sess.request(Request::Data(
-                format!("output-{name}\r\ntest@demo:~$ ").into_bytes(),
+                format!("output-{name}\r\ntest@demo:/demo/{name}$ ").into_bytes(),
             ));
         }
         assert_eq!(app.background.len(), 1);
+        loop {
+            app.pump();
+            if app
+                .sessions()
+                .all(|s| s.term.directory().is_some_and(|p| p.starts_with("/demo/")))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        app.sess.set_files_open(true);
+        app.background[0].set_files_open(true);
         loop {
             app.pump();
             if app.sess.files.is_some()
@@ -841,6 +851,7 @@ async fn simultaneous_tabs_keep_ssh_and_sftp_isolated() -> Result<()> {
         }
     })
     .await?;
+    app.sess.set_files_open(false);
     assert!(!app.sess.files_open && app.sess.ready);
     assert_eq!(app.sess.path, "/demo/beta");
     assert!(!app.sess.term.context(2048).contains("output-alpha"));

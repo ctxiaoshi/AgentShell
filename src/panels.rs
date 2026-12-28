@@ -339,33 +339,43 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.;
                 if header_tool(ui, "x", "收起文件管理") {
-                    self.sess.files_open = false;
+                    self.sess.set_files_open(false);
                 }
-                ui.add_enabled_ui(self.sess.ready && !self.sess.working, |ui| {
-                    if header_tool(ui, "folder-plus", "新建文件夹") {
-                        self.sess.notice.clear();
-                        self.sess.dialog = Some(Dialog::Folder(String::new()))
-                    }
-                    if header_tool(ui, "folder", "上传文件夹")
-                        && let Some(p) = rfd::FileDialog::new().pick_folder()
-                    {
-                        job = Some(Job::Upload(cwd.into(), vec![p]))
-                    }
-                    if header_tool(ui, "upload", "上传文件")
-                        && let Some(p) = rfd::FileDialog::new().pick_file()
-                    {
-                        job = Some(Job::Upload(cwd.into(), vec![p]))
-                    }
-                    if header_tool(ui, "rotate-cw", "刷新") {
-                        job = Some(Job::List(cwd.into(), false))
-                    }
-                });
+                ui.add_enabled_ui(
+                    self.sess.ready && !self.sess.working && self.sess.open_requested.is_none(),
+                    |ui| {
+                        if header_tool(ui, "folder-plus", "新建文件夹") {
+                            self.sess.notice.clear();
+                            self.sess.dialog = Some(Dialog::Folder(String::new()))
+                        }
+                        if header_tool(ui, "folder", "上传文件夹")
+                            && let Some(p) = rfd::FileDialog::new().pick_folder()
+                        {
+                            job = Some(Job::Upload(cwd.into(), vec![p]))
+                        }
+                        if header_tool(ui, "upload", "上传文件")
+                            && let Some(p) = rfd::FileDialog::new().pick_file()
+                        {
+                            job = Some(Job::Upload(cwd.into(), vec![p]))
+                        }
+                        if header_tool(ui, "rotate-cw", "刷新") {
+                            job = Some(Job::List(cwd.into(), false))
+                        }
+                    },
+                );
             });
         });
         if !self.sess.ready {
             ui.separator();
             ui.add_space(8.);
             ui.weak("连接主机后浏览远程文件");
+            return;
+        }
+        if self.sess.open_requested.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("正在定位终端目录…");
+            });
             return;
         }
         ui.horizontal(|ui| {
@@ -529,10 +539,7 @@ impl App {
             )
         };
         if clicked {
-            self.sess.files_open = !self.sess.files_open;
-            if self.sess.files_open && self.sess.ready && !self.sess.working {
-                self.sess.refresh();
-            }
+            self.sess.set_files_open(!self.sess.files_open);
         }
     }
     fn tabs(&self, ui: &mut Ui, action: &mut Option<TabAction>) {

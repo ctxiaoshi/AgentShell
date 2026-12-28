@@ -24,6 +24,7 @@ zip = {version="2.6",default-features=false,features=["deflate"]}
 tar = "0.4"
 flate2 = "1"
 vt100 = "0.16"
+percent-encoding = "2"
 regex = "1"
 resvg = { version = "0.47", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }

@@ -77,7 +77,7 @@ impl Prompt {
     pub fn parse(row: &str) -> Option<Self> {
         let row = row.trim_end();
         let marker = row.chars().last()?;
-        if !matches!(marker, '$' | '#' | '%' | '❯' | '➜' | 'λ' | '➤' | '›') {
+        if !matches!(marker, '$' | '#' | '%' | '>' | '❯' | '➜' | 'λ' | '➤' | '›') {
             return None;
         }
         let body = row.strip_suffix(marker)?.trim();
@@ -121,6 +121,7 @@ impl Prompt {
 pub struct ShellSignals {
     pub exit: Option<i32>,
     pub erased_history: bool,
+    pub directory: Option<String>,
 }
 impl vt100::Callbacks for ShellSignals {
     fn unhandled_csi(
@@ -141,11 +142,36 @@ impl vt100::Callbacks for ShellSignals {
             self.erased_history = true;
         }
     }
-    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
         if let [b"133" | b"633", b"D", code, ..] = params {
             self.exit = std::str::from_utf8(code).ok().and_then(|v| v.parse().ok());
         }
+        if !screen.alternate_screen()
+            && let Some(path) = reported_directory(params)
+        {
+            self.directory = Some(path);
+        }
     }
+}
+
+// OSC 7 carries a file URI. Only its path is used, always on this tab's SFTP connection.
+fn reported_directory(params: &[&[u8]]) -> Option<String> {
+    let path = match params {
+        [b"7", uri] => {
+            let uri = std::str::from_utf8(uri).ok()?.strip_prefix("file://")?;
+            let path = &uri[uri.find('/')?..];
+            percent_encoding::percent_decode_str(path)
+                .decode_utf8()
+                .ok()?
+                .into_owned()
+        }
+        [b"1337", field] => std::str::from_utf8(field)
+            .ok()?
+            .strip_prefix("CurrentDir=")?
+            .to_owned(),
+        _ => return None,
+    };
+    (path.starts_with('/') && !path.contains(char::is_control)).then_some(path)
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]

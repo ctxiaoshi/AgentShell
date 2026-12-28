@@ -156,6 +156,8 @@ pub struct Terminal {
     selection: Selection,
     pub paths: crate::completion::Completer,
     vt: Parser<crate::prompt::ShellSignals>,
+    cwd: Option<String>,
+    cd_target: Option<String>,
     pub options: crate::prompt::Options,
     pub decoration: crate::prompt::Session,
     echoes: VecDeque<Echo>,
@@ -211,6 +213,47 @@ fn color(c: Color, default: Color32) -> Color32 {
 fn prompt(s: &str) -> bool {
     s.trim_end()
         .ends_with(['$', '#', '%', '>', '❯', '➜', 'λ', '➤', '›'])
+}
+// Only infer literal cd arguments, and only use them after a matching prompt.
+fn cd_target(command: &str, cwd: Option<&str>) -> Option<String> {
+    let args = command
+        .trim()
+        .strip_prefix("cd")?
+        .strip_prefix(char::is_whitespace)?
+        .trim();
+    let args = args.strip_prefix("-- ").unwrap_or(args).trim();
+    let path = if let Some(inner) = args.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        if inner.contains('\'') {
+            return None;
+        }
+        inner
+    } else {
+        let quoted = args.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+        let literal = quoted.unwrap_or(args);
+        if literal.contains(['$', '`', '\\', '"', '\''])
+            || (quoted.is_none()
+                && (literal.contains(char::is_whitespace)
+                    || literal.contains([';', '|', '&', '>', '<', '*', '?', '{', '(', '['])))
+        {
+            return None;
+        }
+        literal
+    };
+    if path.is_empty() || path.starts_with('-') || path.contains(char::is_control) {
+        return None;
+    }
+    if path.starts_with('/') || path.starts_with("~/") {
+        Some(path.to_owned())
+    } else if path == ".." {
+        let (parent, _) = cwd?.trim_end_matches('/').rsplit_once('/')?;
+        Some(if parent.is_empty() {
+            "/".into()
+        } else {
+            parent.into()
+        })
+    } else {
+        Some(crate::files::join(cwd?, path))
+    }
 }
 fn raw_bytes(event: &Event, bracketed: bool) -> Option<Vec<u8>> {
     match event {
@@ -280,6 +323,8 @@ impl Default for Terminal {
             mention: 0,
             cursor_target: None,
             vt: Parser::new_with_callbacks(30, 90, 1500, Default::default()),
+            cwd: None,
+            cd_target: None,
             options: Default::default(),
             decoration: Default::default(),
             echoes: Default::default(),
@@ -307,6 +352,8 @@ impl Terminal {
         if std::mem::take(&mut self.vt.callbacks_mut().erased_history) {
             self.clear_history();
         }
+        // OSC and the visible prompt can arrive in separate SSH packets.
+        let reported = self.vt.callbacks().directory.as_ref();
         self.dirty = true;
         let s = self.vt.screen();
         let (r, c) = s.cursor_position();
@@ -318,8 +365,41 @@ impl Terminal {
         if !self.pending || data.contains(&b'\n') || s.alternate_screen() {
             self.echo_pending = false;
         }
-        if !self.pending && !s.alternate_screen() && crate::prompt::Prompt::parse(&row).is_some() {
-            self.decoration.finish(self.vt.callbacks().exit);
+        let has_report = reported.is_some();
+        if let Some(dir) = reported {
+            self.cwd = Some(dir.clone());
+            self.cd_target = None;
+        }
+        if !self.pending && !s.alternate_screen() {
+            let mut first = r;
+            while first > 0 && s.row_wrapped(first - 1) {
+                first -= 1;
+            }
+            let mut full: String = s
+                .rows(0, s.size().1)
+                .skip(first.into())
+                .take((r - first).into())
+                .collect();
+            full.push_str(&row);
+            // Virtual environments commonly prepend the name to the shell prompt.
+            let full = full
+                .strip_prefix('(')
+                .and_then(|p| p.split_once(") "))
+                .map_or(full.as_str(), |(_, p)| p);
+            if let Some(shell) = crate::prompt::Prompt::parse(full) {
+                let code = self.vt.callbacks().exit;
+                self.decoration.finish(code);
+                if !has_report && let Some(path) = shell.query_path() {
+                    self.cwd = Some(path.to_owned());
+                } else if let Some(target) = self.cd_target.take()
+                    && code.is_none_or(|n| n == 0)
+                    && target.trim_end_matches('/').rsplit('/').next() == Some(&shell.path)
+                {
+                    // A short [user@host dir] prompt confirms the expected leaf.
+                    self.cwd = Some(target);
+                }
+                self.cd_target = None;
+            }
         }
         if let Some(run) = &mut self.running {
             run.capture.process(data);
@@ -337,9 +417,15 @@ impl Terminal {
                         && row.starts_with(prefix)
                         && row.trim_end().chars().last() == run.prompt.trim_end().chars().last()));
         }
+        if !self.pending && !s.alternate_screen() {
+            self.vt.callbacks_mut().directory = None;
+        }
     }
     pub fn awaiting(&self) -> bool {
         self.offer.as_ref().is_some_and(|p| !p.0)
+    }
+    pub fn directory(&self) -> Option<&str> {
+        self.cwd.as_deref()
     }
     pub fn run_automatic(&mut self, tx: &Sender) {
         if self.offer.as_ref().is_some_and(|p| p.0) {
@@ -360,6 +446,9 @@ impl Terminal {
         self.vt.screen().size()
     }
     pub fn disconnected(&mut self) {
+        self.vt.callbacks_mut().directory = None;
+        self.cwd = None;
+        self.cd_target = None;
         self.decoration = Default::default();
         self.stop();
         self.paths.reset();
@@ -608,6 +697,8 @@ impl Terminal {
         self.reset_line();
     }
     fn submitted(&mut self, prompt: &str, command: &str) {
+        self.vt.callbacks_mut().directory = None;
+        self.cd_target = cd_target(command, self.directory());
         // Some terminfo entries only send ED 2, which leaves scrollback intact.
         if command.trim() == "clear" && !self.direct() {
             self.clear_display();
@@ -1756,4 +1847,32 @@ fn submitted_prompts_keep_their_own_metrics_on_screen_in_scrollback_and_around_a
     let raw = t.context(16384);
     assert_eq!(raw.matches("dev@box:~/app$ pwd").count(), 2);
     assert!(!raw.contains("123ms") && raw.contains("reply"));
+}
+
+#[test]
+fn file_directory_tracks_remote_prompts_without_changing_the_shell() {
+    let mut t = Terminal::default();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    t.output(b"\x1b[32mdev@box:~/app files$ \x1b[0m");
+    assert_eq!(t.directory(), Some("~/app files"));
+    t.line = "cd /srv/api".into();
+    t.execute(&tx);
+    t.output(b"cd /srv/api\r\n[dev@box api]$ ");
+    assert_eq!(t.directory(), Some("/srv/api"));
+    assert!(matches!(rx.try_recv(),Ok(Request::Data(b)) if b==b"cd /srv/api\r"));
+    assert!(rx.try_recv().is_err());
+    t.line = "cd missing".into();
+    t.execute(&tx);
+    t.output(b"cd missing\r\nNo such directory\r\n[dev@box api]$ ");
+    assert_eq!(t.directory(), Some("/srv/api"));
+    t.output(b"\r\n\x1b]7;file://box/srv/my%20");
+    t.output(b"app/%E4%B8%AD\x1b\\custom $ ");
+    assert_eq!(t.directory(), Some("/srv/my app/中"));
+    t.output(b"\x1b[?1049h\x1b]7;file://box/tmp\x07fake@demo:/tmp$ \x1b[?1049l");
+    t.clear();
+    assert_eq!(t.directory(), Some("/srv/my app/中"));
+    t.disconnected();
+    assert!(t.directory().is_none());
+    t.output(b"dev@box:~$ ");
+    assert_eq!(t.directory(), Some("~"));
 }
