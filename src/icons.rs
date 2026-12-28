@@ -121,11 +121,35 @@ pub fn tool(ui: &mut Ui, name: &str, hint: &str) -> bool {
         .on_hover_text(hint)
         .clicked()
 }
+pub const HEADER_HEIGHT: f32 = 30.;
+pub const HEADER_FILL: Color32 = Color32::from_rgb(44, 47, 53);
+pub fn header_tool(ui: &mut Ui, name: &str, hint: &str) -> bool {
+    let (r, response) = ui.allocate_exact_size(Vec2::splat(HEADER_HEIGHT), Sense::click());
+    let over = response.hovered();
+    ui.painter()
+        .rect_filled(r, 5., if over { BORDER } else { HEADER_FILL });
+    draw(
+        ui.painter(),
+        name,
+        r.center(),
+        16.,
+        if over {
+            INK
+        } else {
+            Color32::from_rgb(194, 200, 211)
+        },
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint)
+        .clicked()
+}
 pub fn button(ui: &mut Ui, name: &str, label: &str, fill: Color32, color: Color32) -> bool {
     let text =
         ui.painter()
             .layout_no_wrap(label.into(), TextStyle::Button.resolve(ui.style()), color);
-    let (r, response) = ui.allocate_exact_size(vec2(text.size().x + 44., 30.), Sense::click());
+    let (r, response) =
+        ui.allocate_exact_size(vec2(text.size().x + 44., HEADER_HEIGHT), Sense::click());
     ui.painter().rect_filled(
         r,
         5.,

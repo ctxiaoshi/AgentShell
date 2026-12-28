@@ -561,3 +561,117 @@ fn project_details_are_read_only_and_scoped() {
     assert!(p.changed);
     assert_eq!(parse_project(b""), Default::default());
 }
+
+#[tokio::test]
+async fn ai_messages_and_commands_return_to_their_own_tab() -> Result<()> {
+    use crate::{Action, App, Route, Session};
+    let temp = tempfile::tempdir()?;
+    let mut app = App::new(temp.path().join("config.json"));
+    let model = &mut app.vault.as_mut().unwrap().config.model;
+    model.name = "example".into();
+    model.url = "https://example.com/v1".into();
+    let mock = |i: usize| {
+        let (send, rx) = mpsc::unbounded_channel();
+        let (tx, events) = mpsc::channel(16);
+        let conn = Connection {
+            send,
+            events,
+            task: tokio::spawn(async {}),
+        };
+        (
+            Session {
+                tab: i as u64 + 1,
+                host: Some(i),
+                ready: true,
+                conn: Some(conn),
+                ..Default::default()
+            },
+            tx,
+            rx,
+        )
+    };
+    let (a, ta, mut ra) = mock(0);
+    let (b, tb, mut rb) = mock(1);
+    app.sess = a;
+    app.background.push(b);
+    for (i, name, other, rx) in [(0, "alpha", "beta", &mut ra), (1, "beta", "alpha", &mut rb)] {
+        app.select(i);
+        app.sess
+            .term
+            .output(format!("log-{name}\r\ndev@box:~$ ").as_bytes());
+        app.sess.term.line = format!("question-{name}");
+        app.sess.term.refs.push(format!("/{name}"));
+        app.action(Action::Submit(Route::Ask));
+        let Request::Ask {
+            question,
+            history,
+            paths,
+            ..
+        } = rx.try_recv()?
+        else {
+            panic!("expected Ask")
+        };
+        assert_eq!(question, format!("question-{name}"));
+        assert_eq!(paths, [format!("/{name}")]);
+        assert!(history.contains(name) && !history.contains(other));
+    }
+    tb.send(Event::Answer("reply-beta".into())).await.unwrap();
+    ta.send(Event::Answer("reply-alpha".into())).await.unwrap();
+    app.pump();
+    let b = app.sess.term.context(4096);
+    let a = app.background[0].term.context(4096);
+    assert!(b.contains("reply-beta") && !b.contains("alpha"));
+    assert!(a.contains("reply-alpha") && !a.contains("beta"));
+    let (reply, _result) = oneshot::channel();
+    app.background[0].term.busy = true;
+    ta.send(Event::Proposal(
+        ai::Command {
+            command: "pwd".into(),
+            markdown: "dir".into(),
+        },
+        false,
+        reply,
+    ))
+    .await
+    .unwrap();
+    app.pump();
+    assert!(app.background[0].term.awaiting() && !app.sess.term.awaiting());
+    assert!(ra.try_recv().is_err() && rb.try_recv().is_err());
+    app.select(0);
+    app.sess
+        .term
+        .decide(&app.sess.conn.as_ref().unwrap().send, true);
+    assert!(matches!(ra.try_recv(),Ok(Request::Data(b)) if b==b"pwd\r"));
+    assert!(rb.try_recv().is_err());
+    // An authorized automatic command must target B even while A is visible.
+    // A locked window must wait until its configuration is available again.
+    app.vault.as_mut().unwrap().config.model.access = ai::Access::Auto;
+    let vault = app.vault.take();
+    let (reply, _auto_result) = oneshot::channel();
+    app.background[0].term.busy = true;
+    tb.send(Event::Proposal(
+        ai::Command {
+            command: "date".into(),
+            markdown: "time".into(),
+        },
+        true,
+        reply,
+    ))
+    .await
+    .unwrap();
+    app.pump();
+    assert!(ra.try_recv().is_err() && rb.try_recv().is_err());
+    app.vault = vault;
+    app.pump();
+    assert!(matches!(rb.try_recv(), Ok(Request::Data(b)) if b==b"date\r"));
+    assert!(ra.try_recv().is_err());
+    app.select(1);
+    app.sess.term.stop();
+    ta.send(Event::End("lost alpha".into())).await.unwrap();
+    app.pump();
+    assert!(app.sess.ready && app.sess.notice.is_empty() && !app.background[0].ready);
+    app.sess.term.clear();
+    assert!(!app.sess.term.context(4096).contains("reply-beta"));
+    assert!(app.background[0].term.context(4096).contains("reply-alpha"));
+    Ok(())
+}

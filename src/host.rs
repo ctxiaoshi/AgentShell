@@ -61,17 +61,17 @@ impl App {
             if changed {
                 h.pin.clear();
             }
-            reset = self.sess.host == Some(i) && (changed || old.user != h.user);
+            reset = changed || old.user != h.user;
             *old = h.clone();
         } else {
             cfg.hosts.push(h.clone());
         }
         vault.save(cfg, None)?;
         if reset {
-            self.sess = Session::default();
+            self.close_tab(i);
         }
         self.filter.clear();
-        self.notice.clear();
+        self.sess.notice.clear();
         Ok(i)
     }
 }
@@ -263,11 +263,7 @@ impl Form {
             match app.persist_host(&mut self.host.clone(), self.auth, self.index) {
                 Ok(i) => {
                     if connect {
-                        if app.sess.conn.is_some() {
-                            app.dialog = Some(Dialog::Switch(i));
-                        } else {
-                            app.connect(i);
-                        }
+                        app.connect(i);
                     }
                     close = true;
                 }

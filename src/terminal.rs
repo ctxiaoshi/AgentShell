@@ -341,6 +341,18 @@ impl Terminal {
     pub fn awaiting(&self) -> bool {
         self.offer.as_ref().is_some_and(|p| !p.0)
     }
+    pub fn run_automatic(&mut self, tx: &Sender) {
+        if self.offer.as_ref().is_some_and(|p| p.0) {
+            self.decide(tx, true);
+        }
+    }
+    pub fn limit_permissions(&mut self, access: ai::Access) {
+        if let Some((auto, _)) = &mut self.offer
+            && let Some(Part::Command(cmd, _)) = self.parts.back()
+        {
+            *auto &= access.permits(cmd);
+        }
+    }
     pub fn direct(&self) -> bool {
         self.running.is_some() || self.vt.screen().alternate_screen() || self.pending
     }
@@ -848,7 +860,6 @@ impl Terminal {
             let _ = tx.send(Request::Project(id, dir));
         }
         let ready = active && !self.direct() && self.line.is_empty();
-        let auto = self.offer.as_ref().is_some_and(|p| p.0);
         let mut decision = None;
         let mut action = None;
         ScrollArea::vertical()
@@ -901,8 +912,10 @@ impl Terminal {
                 );
                 action = self.grid(ui, tx, active, vec2(cell, line), live, shell.as_ref());
             });
-        if let Some(value) = decision.or((auto && ready).then_some(true)) {
+        if let Some(value) = decision {
             self.decide(tx, value);
+        } else if ready {
+            self.run_automatic(tx);
         }
         action
     }
@@ -1205,7 +1218,7 @@ impl Terminal {
             }) {
                 self.paths.reset();
             }
-            if let Some(pick) = self.paths.popup(ui.ctx(), self.anchor) {
+            if let Some(pick) = self.paths.popup(ui, self.anchor) {
                 self.cursor_target = Some(pick.apply(&mut self.line));
                 self.focus = true;
             }

@@ -18,10 +18,14 @@ impl russh_sftp::server::Handler for Files {
     fn unimplemented(&self) -> StatusCode {
         StatusCode::OpUnsupported
     }
-    async fn realpath(&mut self, id: u32, _: String) -> Result<Name, StatusCode> {
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
         Ok(Name {
             id,
-            files: vec![File::dummy("/demo")],
+            files: vec![File::dummy(if path.starts_with("/demo/") {
+                &path
+            } else {
+                "/demo"
+            })],
         })
     }
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
@@ -264,7 +268,7 @@ async fn ssh_sftp_and_assistant() -> Result<()> {
     // Lock while the authenticated SSH connection is live. The remote peer accepts only one connection.
     let dir = tempfile::tempdir()?;
     let mut app = App::new(dir.path().join("vault.json"));
-    assert!(app.hide_files);
+    assert!(!app.sess.files_open);
     let v = app.vault.as_mut().unwrap();
     let mut cfg = v.config.clone();
     cfg.hosts.push(h);
@@ -273,12 +277,12 @@ async fn ssh_sftp_and_assistant() -> Result<()> {
     app.sess.host = Some(0);
     app.sess.ready = true;
     app.sess.term.output(b"retained\r\n");
-    app.dialog = Some(Dialog::Document(Document::Text {
+    app.sess.dialog = Some(Dialog::Document(Document::Text {
         path: "/test".into(),
         editor: editor::Editor::new("unsaved".into()),
         discard: false,
     }));
-    app.request(Request::Data(b"during-lock".to_vec()));
+    app.sess.request(Request::Data(b"during-lock".to_vec()));
     app.lock(&Context::default());
     assert!(app.vault.is_none());
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -328,7 +332,7 @@ async fn ssh_sftp_and_assistant() -> Result<()> {
     assert!(!app.unlock_failed && app.password.is_empty() && app.vault.is_some());
     assert!(app.sess.ready && app.sess.term.context(1000).contains("retained"));
     assert!(
-        matches!(app.dialog,Some(Dialog::Document(Document::Text{ref editor,..})) if editor.contents()=="unsaved")
+        matches!(app.sess.dialog,Some(Dialog::Document(Document::Text{ref editor,..})) if editor.contents()=="unsaved")
     );
     Ok(())
 }
@@ -605,7 +609,7 @@ fn trust_only_after_explicit_click() -> Result<()> {
     let fp = "SHA256:Yw5GdGfoSYGdOei8Z5gQp2p8McA3FnKjIUdE9TzVD2Q";
     let click = |app: &mut App, name: &str| click_modal(&ctx, app, name);
     let (reply, mut result) = oneshot::channel();
-    app.dialog = Some(Dialog::Trust(fp.into(), reply));
+    app.sess.dialog = Some(Dialog::Trust(fp.into(), reply));
     let out = click(&mut app, "复制指纹");
     assert!(
         out.platform_output
@@ -619,9 +623,11 @@ fn trust_only_after_explicit_click() -> Result<()> {
     ));
     click(&mut app, "取消连接");
     assert!(!result.try_recv()?);
-    assert!(app.dialog.is_none() && app.vault.as_ref().unwrap().config.hosts[0].pin.is_empty());
+    assert!(
+        app.sess.dialog.is_none() && app.vault.as_ref().unwrap().config.hosts[0].pin.is_empty()
+    );
     let (reply, mut result) = oneshot::channel();
-    app.dialog = Some(Dialog::Trust(fp.into(), reply));
+    app.sess.dialog = Some(Dialog::Trust(fp.into(), reply));
     click(&mut app, "信任并连接");
     assert!(result.try_recv()?);
     assert_eq!(
@@ -676,7 +682,7 @@ fn editor_protects_unsaved_changes_at_minimum_size() -> Result<()> {
     let ctx = Context::default();
     theme(&ctx);
     let path = "/home/dev/config.toml";
-    app.dialog = Some(Dialog::Document(Document::Text {
+    app.sess.dialog = Some(Dialog::Document(Document::Text {
         path: path.into(),
         editor: {
             let mut e = editor::Editor::new("old".into());
@@ -694,7 +700,7 @@ fn editor_protects_unsaved_changes_at_minimum_size() -> Result<()> {
     );
     click_modal(&ctx, &mut app, "取消");
     assert!(matches!(
-        app.dialog,
+        app.sess.dialog,
         Some(Dialog::Document(Document::Text { discard: true, .. }))
     ));
     click_modal(&ctx, &mut app, "继续编辑");
@@ -707,12 +713,12 @@ fn editor_protects_unsaved_changes_at_minimum_size() -> Result<()> {
         modifiers: Modifiers::COMMAND,
     };
     draw_modal(&ctx, &mut app, vec![key]);
-    assert!(app.sess.working && app.dialog.is_some());
+    assert!(app.sess.working && app.sess.dialog.is_some());
     app.sess.working = false;
-    app.notice = "远端文件已变化".into();
+    app.sess.notice = "远端文件已变化".into();
     click_modal(&ctx, &mut app, "取消");
     click_modal(&ctx, &mut app, "放弃修改");
-    assert!(app.dialog.is_none());
+    assert!(app.sess.dialog.is_none());
     Ok(())
 }
 #[tokio::test]
@@ -765,5 +771,119 @@ async fn model_retries_rejected_limits_and_preserves_long_answers() -> Result<()
     let text = ai::ask(&m, &mut b, &"hello world ".repeat(300)).await?;
     mock.await?;
     assert_eq!(text.len(), 36000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn simultaneous_tabs_keep_ssh_and_sftp_isolated() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut app = App::new(temp.path().join("test.json"));
+    for name in ["one", "two"] {
+        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        let mut h = Host::default();
+        h.name = name.into();
+        h.addr = "127.0.0.1".into();
+        h.user = "tester".into();
+        h.password = "dummy".into();
+        h.port = tcp.local_addr()?.port();
+        app.vault.as_mut().unwrap().config.hosts.push(h);
+        let config = server::Config {
+            keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?],
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            let (socket, _) = tcp.accept().await.unwrap();
+            let _ = server::run_stream(Arc::new(config), socket, Server::default())
+                .await
+                .unwrap()
+                .await;
+        });
+    }
+    app.connect(0);
+    app.connect(1);
+    let first = app.session(0).unwrap().conn.as_ref().unwrap().send.clone();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            app.pump();
+            for s in std::iter::once(&mut app.sess).chain(&mut app.background) {
+                if let Some(Dialog::Trust(_, reply)) = s.waiting.pop_front() {
+                    reply.send(true).unwrap();
+                }
+            }
+            if app.sessions().all(|s| s.ready) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for (id, name) in [(0, "alpha"), (1, "beta")] {
+            app.connect(id);
+            app.sess.files_open = id == 0;
+            app.sess.term.line = format!("draft-{name}");
+            app.sess.job(Job::List(format!("/demo/{name}"), false));
+            app.sess.request(Request::Data(
+                format!("output-{name}\r\ntest@demo:~$ ").into_bytes(),
+            ));
+        }
+        assert_eq!(app.background.len(), 1);
+        loop {
+            app.pump();
+            if app.sess.files.is_some()
+                && app.background[0].files.is_some()
+                && app.sess.term.context(2048).contains("output-beta")
+                && app.background[0]
+                    .term
+                    .context(2048)
+                    .contains("output-alpha")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(!app.sess.files_open && app.sess.ready);
+    assert_eq!(app.sess.path, "/demo/beta");
+    assert!(!app.sess.term.context(2048).contains("output-alpha"));
+    let ctx = Context::default();
+    theme(&ctx);
+    let click_tab = |app: &mut App, x| {
+        let pos = pos2(x, 24.);
+        for pass in 0..4 {
+            let events = if pass < 2 {
+                vec![]
+            } else {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: pass == 2,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let mut out = ctx.run_ui(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1320., 820.))),
+                    ..Default::default()
+                },
+                |ui| app.panels(ui),
+            );
+            out.textures_delta.clear();
+        }
+    };
+    click_tab(&mut app, 280.);
+    assert!(app.sess.files_open && app.sess.ready);
+    assert!(first.same_channel(&app.sess.conn.as_ref().unwrap().send));
+    assert_eq!(app.sess.path, "/demo/alpha");
+    assert_eq!(app.sess.term.line, "draft-alpha");
+    assert!(!app.sess.term.context(2048).contains("output-beta"));
+    click_tab(&mut app, 551.);
+    assert!(matches!(app.sess.dialog, Some(Dialog::CloseTab(1))));
+    click_modal(&ctx, &mut app, "关闭标签");
+    assert!(app.background.is_empty() && app.sess.ready && !first.is_closed());
+    app.close_tab(0);
+    assert!(app.sess.host.is_none());
     Ok(())
 }

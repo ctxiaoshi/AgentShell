@@ -121,10 +121,14 @@ enum Dialog {
     Trust(String, oneshot::Sender<bool>),
     Document(Document),
     Folder(String),
-    Switch(usize),
+    CloseTab(usize),
 }
 #[derive(Default)]
 struct Session {
+    tab: u64,
+    files_open: bool,
+    dialog: Option<Dialog>,
+    notice: String,
     conn: Option<Connection>,
     host: Option<usize>,
     ready: bool,
@@ -141,20 +145,146 @@ struct Session {
     question: String,
     working: bool,
 }
+impl Session {
+    fn disconnected(&mut self) {
+        self.term.disconnected();
+        let dialog = match self.dialog.take() {
+            Some(Dialog::Trust(..) | Dialog::Folder(_)) => None,
+            other => other,
+        };
+        *self = Session {
+            tab: self.tab,
+            host: self.host,
+            term: std::mem::take(&mut self.term),
+            files_open: self.files_open,
+            notice: std::mem::take(&mut self.notice),
+            dialog,
+            ..Default::default()
+        };
+    }
+    fn request(&self, req: Request) {
+        if let Some(c) = &self.conn {
+            let _ = c.send.send(req);
+        }
+    }
+    fn job(&mut self, job: Job) {
+        if self.working {
+            self.notice = "请等待当前文件操作完成".into();
+            return;
+        }
+        if !self.ready {
+            return;
+        }
+        self.working = true;
+        self.request(Request::Files(job));
+    }
+    fn refresh(&mut self) {
+        let p = self
+            .files
+            .as_ref()
+            .map_or(".", |l| l.path.as_str())
+            .to_string();
+        self.job(Job::List(p, false));
+    }
+    fn pump(&mut self) {
+        for _ in 0..64 {
+            let Some(c) = &mut self.conn else { break };
+            let Ok(msg) = c.events.try_recv() else { break };
+            match msg {
+                Message::Trust(fp, reply) => self.waiting.push_back(Dialog::Trust(fp, reply)),
+                Message::Ready => {
+                    self.ready = true;
+                    let (r, c) = self.term.dimensions();
+                    self.request(Request::Resize(c, r));
+                    if self.files_open {
+                        self.refresh()
+                    }
+                }
+                Message::Commands(names) => self.term.commands = names,
+                Message::Project(id, info) => self.term.decoration.receive(id, info),
+                Message::Output(b) => self.term.output(&b),
+                Message::Stats(v) => self.stats = Some(v),
+                Message::Candidates(dir, terminal, entries) => {
+                    let menu = if terminal {
+                        &mut self.term.paths
+                    } else {
+                        &mut self.address
+                    };
+                    menu.receive(dir, entries);
+                }
+                Message::Usage(path, usage) => {
+                    if self.files.as_ref().is_some_and(|l| l.path == path) {
+                        self.usage = usage;
+                        self.measuring = false;
+                    }
+                }
+                Message::End(msg) => {
+                    self.notice = msg;
+                    self.disconnected();
+                }
+                Message::Error(msg) => {
+                    self.working = false;
+                    self.notice = msg;
+                }
+                Message::Answer(a) => {
+                    if self.term.busy {
+                        self.term.answer(&self.question, &a)
+                    }
+                }
+                Message::Proposal(cmd, auto, reply) => {
+                    if self.term.busy {
+                        self.term
+                            .propose(&std::mem::take(&mut self.question), cmd, auto, reply);
+                    }
+                }
+                Message::Files(event) => {
+                    self.working = false;
+                    match event {
+                        Change::Listed(l, true) => self.picker = Some(l),
+                        Change::Listed(l, false) => {
+                            self.path = l.path.clone();
+                            self.address.reset();
+                            self.usage = None;
+                            self.measuring = true;
+                            self.request(Request::Usage(l.path.clone()));
+                            self.files = Some(l)
+                        }
+                        Change::Opened(doc) => {
+                            self.notice.clear();
+                            self.waiting.push_back(Dialog::Document(doc));
+                        }
+                        Change::Saved => {
+                            if matches!(self.dialog, Some(Dialog::Document(_))) {
+                                self.dialog = None;
+                            }
+                            self.term.focus = true;
+                            self.notice = "已保存".into();
+                            self.refresh();
+                        }
+                        Change::Done(s) => {
+                            self.notice = s;
+                            self.refresh();
+                        }
+                    }
+                }
+            }
+        }
+        self.term.tick();
+    }
+}
 struct App {
     store: PathBuf,
     vault: Option<Vault>,
     password: String,
     unlock_failed: bool,
     sess: Session,
-    dialog: Option<Dialog>,
-    notice: String,
+    background: Vec<Session>,
+    next_tab: u64,
     search_active: bool,
     last: Instant,
     draft: Host,
     auth: usize,
     filter: String,
-    hide_files: bool,
     hide_hosts: bool,
 }
 impl App {
@@ -168,9 +298,12 @@ impl App {
             vault,
             password: String::new(),
             unlock_failed: !notice.is_empty(),
-            sess: Session::default(),
-            dialog: None,
-            notice,
+            sess: Session {
+                notice,
+                ..Default::default()
+            },
+            background: vec![],
+            next_tab: 0,
             search_active: false,
             last: Instant::now(),
             draft: {
@@ -180,7 +313,6 @@ impl App {
             },
             auth: 0,
             filter: String::new(),
-            hide_files: true,
             hide_hosts: false,
         }
     }
@@ -191,151 +323,88 @@ impl App {
         self.vault = None;
         self.password.zeroize();
         self.unlock_failed = false;
-        self.notice.clear();
+        self.sess.notice.clear();
         ctx.memory_mut(|m| m.data.clear());
         ctx.request_repaint();
     }
+    fn sessions(&self) -> impl Iterator<Item = &Session> {
+        std::iter::once(&self.sess).chain(&self.background)
+    }
+    fn session(&self, host: usize) -> Option<&Session> {
+        self.sessions().find(|s| s.host == Some(host))
+    }
+    fn select(&mut self, host: usize) {
+        if let Some(index) = self.background.iter().position(|s| s.host == Some(host)) {
+            std::mem::swap(&mut self.sess, &mut self.background[index]);
+            self.sess.term.focus = true;
+        }
+    }
     fn connect(&mut self, id: usize) {
-        let h = self.vault.as_ref().unwrap().config.hosts[id].clone();
-        let term = if self.sess.host == Some(id) {
-            std::mem::take(&mut self.sess.term)
+        self.select(id);
+        if self.sess.host != Some(id) {
+            self.next_tab += 1;
+            let fresh = Session {
+                tab: self.next_tab,
+                host: Some(id),
+                files_open: self.sess.host.is_none() && self.sess.files_open,
+                ..Default::default()
+            };
+            let old = std::mem::replace(&mut self.sess, fresh);
+            if old.host.is_some() {
+                self.background.push(old);
+            }
+        }
+        if self.sess.conn.is_none() {
+            let h = self.vault.as_ref().unwrap().config.hosts[id].clone();
+            self.sess.conn = Some(Connection::new(h));
+            self.sess.notice.clear();
+            self.sess.term.focus = true;
+        }
+    }
+    fn close_tab(&mut self, host: usize) {
+        if self.sess.host == Some(host) {
+            // Select the adjacent tab in opening order, preferring the one on the right.
+            let current = self.sess.tab;
+            let next = self
+                .background
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| (s.tab < current, s.tab.abs_diff(current)))
+                .map(|(i, _)| i);
+            self.sess = next
+                .map(|i| self.background.swap_remove(i))
+                .unwrap_or_default();
+            self.sess.term.focus = true;
         } else {
-            Terminal::default()
-        };
-        self.sess = Session {
-            host: Some(id),
-            term,
-            conn: Some(Connection::new(h)),
-            ..Default::default()
-        };
-        self.notice.clear();
-        self.dialog = None;
-    }
-    fn disconnected(&mut self) {
-        let mut term = std::mem::take(&mut self.sess.term);
-        term.disconnected();
-        self.sess = Session {
-            term,
-            host: self.sess.host,
-            ..Default::default()
-        };
-    }
-    fn request(&self, req: Request) {
-        if let Some(c) = &self.sess.conn {
-            let _ = c.send.send(req);
+            self.background.retain(|s| s.host != Some(host));
         }
     }
-    fn job(&mut self, job: Job) {
-        if self.sess.working {
-            self.notice = "请等待当前文件操作完成".into();
-            return;
+    fn host_removed(&mut self, index: usize) {
+        self.close_tab(index);
+        for s in std::iter::once(&mut self.sess).chain(&mut self.background) {
+            if let Some(host) = &mut s.host
+                && *host > index
+            {
+                *host -= 1;
+            }
         }
-        if !self.sess.ready {
-            return;
-        }
-        self.sess.working = true;
-        self.request(Request::Files(job));
-    }
-    fn refresh(&mut self) {
-        let p = self
-            .sess
-            .files
-            .as_ref()
-            .map_or(".", |l| l.path.as_str())
-            .to_string();
-        self.job(Job::List(p, false));
     }
     fn pump(&mut self) {
-        for _ in 0..128 {
-            let Some(c) = &mut self.sess.conn else { break };
-            let Ok(msg) = c.events.try_recv() else { break };
-            match msg {
-                Message::Trust(fp, reply) => self.sess.waiting.push_back(Dialog::Trust(fp, reply)),
-                Message::Ready => {
-                    self.sess.ready = true;
-                    let (r, c) = self.sess.term.dimensions();
-                    self.request(Request::Resize(c, r));
-                    if !self.hide_files {
-                        self.refresh()
-                    }
-                }
-                Message::Commands(names) => self.sess.term.commands = names,
-                Message::Project(id, info) => self.sess.term.decoration.receive(id, info),
-                Message::Output(b) => self.sess.term.output(&b),
-                Message::Stats(v) => self.sess.stats = Some(v),
-                Message::Candidates(dir, terminal, entries) => {
-                    let menu = if terminal {
-                        &mut self.sess.term.paths
-                    } else {
-                        &mut self.sess.address
-                    };
-                    menu.receive(dir, entries);
-                }
-                Message::Usage(path, usage) => {
-                    if self.sess.files.as_ref().is_some_and(|l| l.path == path) {
-                        self.sess.usage = usage;
-                        self.sess.measuring = false;
-                    }
-                }
-                Message::End(msg) => {
-                    self.notice = msg;
-                    self.disconnected();
-                    if !matches!(
-                        self.dialog,
-                        Some(Dialog::Document(_) | Dialog::Settings(..) | Dialog::Host(..))
-                    ) {
-                        self.dialog = None
-                    }
-                }
-                Message::Error(msg) => {
-                    self.sess.working = false;
-                    self.notice = msg;
-                }
-                Message::Answer(a) => {
-                    if self.sess.term.busy {
-                        self.sess.term.answer(&self.sess.question, &a)
-                    }
-                }
-                Message::Proposal(cmd, auto, reply) => {
-                    if self.sess.term.busy {
-                        self.sess.term.propose(
-                            &std::mem::take(&mut self.sess.question),
-                            cmd,
-                            auto,
-                            reply,
-                        );
-                    }
-                }
-                Message::Files(event) => {
-                    self.sess.working = false;
-                    match event {
-                        Change::Listed(l, true) => self.sess.picker = Some(l),
-                        Change::Listed(l, false) => {
-                            self.sess.path = l.path.clone();
-                            self.sess.address.reset();
-                            self.sess.usage = None;
-                            self.sess.measuring = true;
-                            self.request(Request::Usage(l.path.clone()));
-                            self.sess.files = Some(l)
-                        }
-                        Change::Opened(doc) => {
-                            self.notice.clear();
-                            self.sess.waiting.push_back(Dialog::Document(doc));
-                        }
-                        Change::Saved => {
-                            if matches!(self.dialog, Some(Dialog::Document(_))) {
-                                self.dialog = None;
-                            }
-                            self.sess.term.focus = true;
-                            self.notice = "已保存".into();
-                            self.refresh();
-                        }
-                        Change::Done(s) => {
-                            self.notice = s;
-                            self.refresh();
-                        }
-                    }
-                }
+        let access = self.vault.as_ref().map(|v| v.config.model.access);
+        for s in std::iter::once(&mut self.sess).chain(&mut self.background) {
+            s.pump();
+            if let Some(access) = access {
+                s.term.limit_permissions(access);
+            }
+        }
+        for s in &mut self.background {
+            if access.is_some()
+                && s.ready
+                && s.dialog.is_none()
+                && s.waiting.is_empty()
+                && let Some(conn) = &s.conn
+            {
+                s.term.run_automatic(&conn.send);
             }
         }
     }
@@ -348,7 +417,7 @@ impl App {
                         entries: l.entries.clone(),
                     });
                 } else {
-                    self.job(Job::List(".".into(), true));
+                    self.sess.job(Job::List(".".into(), true));
                 }
             }
             Action::Submit(Route::Shell) => {
@@ -360,7 +429,7 @@ impl App {
                 let m = &self.vault.as_ref().unwrap().config.model;
                 if ai::endpoint(m).is_err() {
                     self.settings(Page::Model);
-                    self.notice = "请先设置模型地址和名称".into();
+                    self.sess.notice = "请先设置模型地址和名称".into();
                     return;
                 }
                 let Some(conn) = self.sess.conn.as_ref() else {
@@ -377,7 +446,7 @@ impl App {
                     paths: t.refs.clone(),
                 };
                 if conn.send.send(request).is_err() {
-                    self.notice = "连接已关闭，提问未发送".into();
+                    self.sess.notice = "连接已关闭，提问未发送".into();
                     return;
                 }
                 self.sess.question = t.line.clone();
@@ -388,8 +457,8 @@ impl App {
     }
     fn settings(&mut self, page: Page) {
         let cfg = &self.vault.as_ref().unwrap().config;
-        self.notice.clear();
-        self.dialog = Some(Dialog::Settings(Box::new(Settings::new(page, cfg))));
+        self.sess.notice.clear();
+        self.sess.dialog = Some(Dialog::Settings(Box::new(Settings::new(page, cfg))));
     }
 }
 impl eframe::App for App {
@@ -423,20 +492,20 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.pump();
-        if self.dialog.is_none() {
-            self.dialog = self.sess.waiting.pop_front();
+        if self.sess.dialog.is_none() {
+            self.sess.dialog = self.sess.waiting.pop_front();
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::L)) {
             self.lock(ui.ctx());
         }
         if self.vault.is_none() {
-            if self.sess.conn.is_some() {
+            if self.sessions().any(|s| s.conn.is_some()) {
                 ui.ctx().request_repaint_after(Duration::from_millis(150))
             }
             self.unlock_ui(ui);
             return;
         }
-        if self.sess.conn.is_some() {
+        if self.sessions().any(|s| s.conn.is_some()) {
             ui.ctx().request_repaint_after(Duration::from_millis(32))
         }
         let cfg = &self.vault.as_ref().unwrap().config;

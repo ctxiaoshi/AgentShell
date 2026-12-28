@@ -10,7 +10,7 @@ pub fn primary(ui: &mut Ui, label: &str) -> bool {
     )
     .clicked()
 }
-use crate::icons::tool;
+use crate::icons::{HEADER_FILL, HEADER_HEIGHT, header_tool, tool};
 pub fn icon(e: &Entry) -> (&'static str, Color32) {
     let blue = Color32::from_rgb(113, 183, 255);
     let gold = Color32::from_rgb(242, 193, 87);
@@ -92,8 +92,33 @@ fn frame() -> Frame {
         .fill(PANEL)
         .inner_margin(Margin::symmetric(12, 9))
 }
+enum TabAction {
+    Connect(usize),
+    Select(usize),
+    Close(usize),
+}
+
+impl Session {
+    fn status(&self) -> (&'static str, Color32) {
+        if !self.waiting.is_empty() || self.term.awaiting() {
+            ("等待处理", WARN)
+        } else if self.term.busy {
+            ("AI 处理中", ACCENT)
+        } else if self.working {
+            ("文件操作中", ACCENT)
+        } else if self.ready {
+            ("已连接", Color32::from_rgb(101, 194, 140))
+        } else if self.conn.is_some() {
+            ("正在连接", ACCENT)
+        } else {
+            ("已断开", MUTED)
+        }
+    }
+}
+
 impl App {
     pub fn panels(&mut self, ui: &mut Ui) {
+        let mut tab_action = None;
         Panel::bottom("bottom")
             .frame(
                 Frame::new()
@@ -140,20 +165,20 @@ impl App {
                     }
                 });
             });
-        if !self.notice.is_empty() && self.dialog.is_none() {
+        if !self.sess.notice.is_empty() && self.sess.dialog.is_none() {
             Panel::bottom("notice").frame(frame()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("×").clicked() {
-                        self.notice.clear()
+                        self.sess.notice.clear()
                     }
-                    ui.add(Label::new(RichText::new(&self.notice).color(WARN)).wrap());
+                    ui.add(Label::new(RichText::new(&self.sess.notice).color(WARN)).wrap());
                 });
             });
         }
         if self.hide_hosts {
             self.search_active = false;
         }
-        if self.hide_files {
+        if !self.sess.files_open {
             self.sess.editing_path = false;
             self.sess.address.reset();
         }
@@ -162,16 +187,18 @@ impl App {
                 .default_size(234.)
                 .size_range(204.0..=320.0)
                 .frame(frame())
-                .show(ui, |ui| self.hosts(ui));
+                .show(ui, |ui| self.hosts(ui, &mut tab_action));
         }
-        if !self.hide_files {
+        if self.sess.files_open {
             // Keep space for terminal controls when both side panels are wide.
             let max_width = (ui.available_width() - 380.).clamp(270., 430.);
             Panel::right("files")
                 .default_size(282.)
                 .size_range(270.0..=max_width)
                 .frame(frame())
-                .show(ui, |ui| self.files(ui));
+                .show(ui, |ui| {
+                    ui.push_id(("files", self.sess.tab), |ui| self.files(ui))
+                });
         }
         CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin {
@@ -180,12 +207,27 @@ impl App {
                 right: 14,
                 bottom: 14,
             }))
-            .show(ui, |ui| self.shell(ui));
-        if self.vault.is_some() && self.sess.term.picking && self.dialog.is_none() {
+            .show(ui, |ui| self.shell(ui, &mut tab_action));
+        // Finish drawing and routing input to one session before changing the active tab.
+        if self.vault.is_some()
+            && self.sess.dialog.is_none()
+            && let Some(action) = tab_action
+        {
+            ui.memory_mut(|mem| mem.stop_text_input());
+            self.search_active = false;
+            match action {
+                TabAction::Connect(i) => self.connect(i),
+                TabAction::Select(i) => self.select(i),
+                TabAction::Close(i) => self.sess.dialog = Some(Dialog::CloseTab(i)),
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
+        if self.vault.is_some() && self.sess.term.picking && self.sess.dialog.is_none() {
             self.picker(ui.ctx())
         }
     }
-    fn hosts(&mut self, ui: &mut Ui) {
+    fn hosts(&mut self, ui: &mut Ui, tab_action: &mut Option<TabAction>) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("主机列表").size(14.).strong());
             ui.colored_label(
@@ -194,12 +236,12 @@ impl App {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.;
-                if tool(ui, "panel-left-close", "收起主机列表") {
+                if header_tool(ui, "panel-left-close", "收起主机列表") {
                     self.hide_hosts = true;
                     self.sess.term.focus = true;
                 }
-                if tool(ui, "plus", "添加主机") {
-                    self.dialog = Some(add_host())
+                if header_tool(ui, "plus", "添加主机") {
+                    self.sess.dialog = Some(add_host())
                 }
             });
         });
@@ -213,7 +255,10 @@ impl App {
             .paste_on_right_click()
             .has_focus();
         ui.add_space(3.);
-        let mut next = None;
+        let states: std::collections::HashMap<_, _> = self
+            .sessions()
+            .filter_map(|s| Some((s.host?, (s.conn.is_some(), s.ready))))
+            .collect();
         let hosts = &self.vault.as_ref().unwrap().config.hosts;
         ScrollArea::vertical().show(ui, |ui| {
             for (idx, h) in hosts.iter().enumerate() {
@@ -224,6 +269,7 @@ impl App {
                     continue;
                 }
                 let selected = self.sess.host == Some(idx);
+                let (connected, ready) = states.get(&idx).copied().unwrap_or_default();
                 let (rect, r) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 57.), Sense::click());
                 let pen = ui.painter().with_clip_rect(rect);
@@ -238,7 +284,7 @@ impl App {
                     18.,
                     if selected { ACCENT } else { MUTED },
                 );
-                if selected && self.sess.ready {
+                if ready {
                     pen.circle_filled(p + vec2(26., 34.), 3.5, Color32::from_rgb(101, 194, 140));
                 }
                 pen.text(
@@ -255,23 +301,17 @@ impl App {
                     FontId::proportional(12.),
                     MUTED,
                 );
-                if r.clicked() && (!selected || self.sess.conn.is_none()) {
-                    next = Some(idx);
+                if r.clicked() && (!selected || !connected) {
+                    *tab_action = Some(TabAction::Connect(idx));
                 }
                 r.on_hover_text("单击连接 · 右键管理").context_menu(|ui| {
-                    if ui
-                        .add_enabled(!selected || self.sess.conn.is_none(), Button::new("编辑"))
-                        .clicked()
-                    {
-                        self.dialog = Some(host::form(Some(idx), h.clone()));
+                    if ui.add_enabled(!connected, Button::new("编辑")).clicked() {
+                        self.sess.dialog = Some(host::form(Some(idx), h.clone()));
                         ui.close();
                     }
-                    if ui
-                        .add_enabled(self.sess.conn.is_none(), Button::new("删除"))
-                        .clicked()
-                    {
-                        self.notice.clear();
-                        self.dialog = Some(Dialog::Delete(idx));
+                    if ui.add_enabled(!connected, Button::new("删除")).clicked() {
+                        self.sess.notice.clear();
+                        self.sess.dialog = Some(Dialog::Delete(idx));
                         ui.close();
                     }
                 });
@@ -283,14 +323,6 @@ impl App {
                 });
             }
         });
-        if let Some(idx) = next {
-            if self.sess.conn.is_some() {
-                self.notice.clear();
-                self.dialog = Some(Dialog::Switch(idx))
-            } else {
-                self.connect(idx)
-            }
-        }
     }
     fn files(&mut self, ui: &mut Ui) {
         let drop_rect = ui.available_rect_before_wrap();
@@ -306,25 +338,25 @@ impl App {
             ui.label(RichText::new("文件管理").size(16.).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.;
-                if tool(ui, "x", "收起文件管理") {
-                    self.hide_files = true;
+                if header_tool(ui, "x", "收起文件管理") {
+                    self.sess.files_open = false;
                 }
                 ui.add_enabled_ui(self.sess.ready && !self.sess.working, |ui| {
-                    if tool(ui, "folder-plus", "新建文件夹") {
-                        self.notice.clear();
-                        self.dialog = Some(Dialog::Folder(String::new()))
+                    if header_tool(ui, "folder-plus", "新建文件夹") {
+                        self.sess.notice.clear();
+                        self.sess.dialog = Some(Dialog::Folder(String::new()))
                     }
-                    if tool(ui, "folder", "上传文件夹")
+                    if header_tool(ui, "folder", "上传文件夹")
                         && let Some(p) = rfd::FileDialog::new().pick_folder()
                     {
                         job = Some(Job::Upload(cwd.into(), vec![p]))
                     }
-                    if tool(ui, "upload", "上传文件")
+                    if header_tool(ui, "upload", "上传文件")
                         && let Some(p) = rfd::FileDialog::new().pick_file()
                     {
                         job = Some(Job::Upload(cwd.into(), vec![p]))
                     }
-                    if tool(ui, "rotate-cw", "刷新") {
+                    if header_tool(ui, "rotate-cw", "刷新") {
                         job = Some(Job::List(cwd.into(), false))
                     }
                 });
@@ -338,16 +370,16 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
-            if tool(ui, "arrow-up", "上级目录") {
+            if header_tool(ui, "arrow-up", "上级目录") {
                 job = Some(Job::List(parent(cwd), false))
             }
-            if tool(ui, "home", "返回用户家目录") {
+            if header_tool(ui, "home", "返回用户家目录") {
                 job = Some(Job::List(".".into(), false));
             }
             let s = &mut self.sess;
             let menu = &mut s.address;
             let id = ui.scope_id().with("address");
-            if self.dialog.is_some() {
+            if s.dialog.is_some() {
                 menu.reset();
             }
             let mut enter = false;
@@ -377,7 +409,7 @@ impl App {
                     &c.send,
                 );
             }
-            if let Some(pick) = menu.popup(ui.ctx(), r.rect.left_bottom() + vec2(0., 4.)) {
+            if let Some(pick) = menu.popup(ui, r.rect.left_bottom() + vec2(0., 4.)) {
                 pick.apply(&mut s.path);
                 enter = true;
             }
@@ -426,8 +458,8 @@ impl App {
                     }
                 });
             directory_footer(ui, l, self.sess.usage.as_ref(), self.sess.measuring);
-            if self.dialog.is_none()
-                && !self.hide_files
+            if self.sess.dialog.is_none()
+                && self.sess.files_open
                 && !self.sess.term.picking
                 && !Popup::is_any_open(ui.ctx())
                 && let Some(paths) = file_drop(ui, drop_rect, cwd, self.sess.working)
@@ -436,7 +468,7 @@ impl App {
             }
         }
         if let Some(j) = job {
-            self.job(j);
+            self.sess.job(j);
         }
     }
     fn execution_menu(&mut self, ui: &mut Ui) {
@@ -467,17 +499,17 @@ impl App {
             let mut cfg = vault.config.clone();
             cfg.model.access = choice;
             if let Err(e) = vault.save(cfg, None) {
-                self.notice = format!("保存命令权限失败 · {e}");
+                self.sess.notice = format!("保存命令权限失败 · {e}");
             }
             self.sess.term.focus = true;
         }
     }
     fn file_toggle(&mut self, ui: &mut Ui, compact: bool) {
         let clicked = if compact {
-            tool(
+            header_tool(
                 ui,
                 "panel-right",
-                if self.hide_files {
+                if !self.sess.files_open {
                     "展开文件管理"
                 } else {
                     "收起文件管理"
@@ -488,51 +520,166 @@ impl App {
                 ui,
                 "panel-right",
                 "文件管理",
-                if self.hide_files {
-                    Color32::TRANSPARENT
+                if !self.sess.files_open {
+                    HEADER_FILL
                 } else {
                     SELECTED
                 },
-                if self.hide_files { MUTED } else { ACCENT },
+                if !self.sess.files_open { MUTED } else { ACCENT },
             )
         };
         if clicked {
-            self.hide_files = !self.hide_files;
-            if !self.hide_files && self.sess.ready && !self.sess.working {
-                self.refresh();
+            self.sess.files_open = !self.sess.files_open;
+            if self.sess.files_open && self.sess.ready && !self.sess.working {
+                self.sess.refresh();
             }
         }
     }
-    fn shell(&mut self, ui: &mut Ui) {
+    fn tabs(&self, ui: &mut Ui, action: &mut Option<TabAction>) {
+        let hosts = &self.vault.as_ref().unwrap().config.hosts;
+        let mut tabs: Vec<_> = self.sessions().filter_map(|s| Some((s.host?, s))).collect();
+        tabs.sort_by_key(|(_, s)| s.tab);
+        if tabs.is_empty() {
+            return;
+        }
+        let gap = 4.;
+        ui.spacing_mut().item_spacing.x = gap;
+        let available = ui.available_width();
+        let overflow = tabs.len() > 1 && tabs.len() as f32 * 108. > available;
+        let room = available - if overflow { 50. } else { 0. };
+        let count = ((room / 108.) as usize).clamp(1, tabs.len());
+        let active = tabs
+            .iter()
+            .position(|(_, s)| s.tab == self.sess.tab)
+            .unwrap_or(0);
+        let first = active.saturating_sub(count - 1);
+        let width = ((room + gap) / count as f32 - gap).min(156.);
+        for &(host, session) in &tabs[first..first + count] {
+            let selected = session.tab == self.sess.tab;
+            let h = &hosts[host];
+            let (rect, _) = ui.allocate_exact_size(vec2(width, HEADER_HEIGHT), Sense::hover());
+            let id = ui.scope_id().with(("tab", session.tab));
+            let mut x = rect;
+            x.set_left(x.right() - 26.);
+            let mut body = rect;
+            body.set_right(x.left());
+            let tab = ui
+                .interact(body, id, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let close = ui
+                .interact(x, id.with("close"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let p = ui.painter_at(rect);
+            if selected || tab.hovered() || close.hovered() {
+                p.rect_filled(rect, 5., if selected { SELECTED } else { PANEL });
+            }
+            if close.hovered() {
+                p.rect_filled(x.shrink(4.), 4., BORDER);
+            }
+            let (state, color) = session.status();
+            p.circle_filled(rect.left_center() + vec2(13., 0.), 3.5, color);
+            let mut job = text::LayoutJob::simple_singleline(
+                h.name.clone(),
+                FontId::proportional(14.),
+                if selected { INK } else { MUTED },
+            );
+            job.wrap.max_rows = 1;
+            job.wrap.max_width = (body.width() - 24.).max(1.);
+            let label = ui.fonts_mut(|f| f.layout_job(job));
+            p.galley(
+                body.left_center() + vec2(23., -label.size().y / 2.),
+                label,
+                INK,
+            );
+            icons::draw(
+                &p,
+                "x",
+                x.center(),
+                13.,
+                if close.hovered() { INK } else { MUTED },
+            );
+            if close.clicked() || tab.middle_clicked() {
+                *action = Some(TabAction::Close(host));
+            } else if tab.clicked() && !selected {
+                *action = Some(TabAction::Select(host));
+            }
+            tab.on_hover_text(format!(
+                "{}  ·  {}\n{}@{}:{}",
+                h.name, state, h.user, h.addr, h.port
+            ));
+            close.on_hover_text("关闭标签");
+        }
+        if overflow {
+            ui.menu_button("•••", |ui| {
+                ScrollArea::vertical().max_height(340.).show(ui, |ui| {
+                    for &(host, session) in &tabs {
+                        let h = &hosts[host];
+                        if ui
+                            .selectable_label(
+                                session.tab == self.sess.tab,
+                                format!(
+                                    "{}  ·  {}@{}  ·  {}",
+                                    h.name,
+                                    h.user,
+                                    h.addr,
+                                    session.status().0
+                                ),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(TabAction::Select(host));
+                            ui.close();
+                        }
+                    }
+                });
+            })
+            .response
+            .on_hover_text("所有终端标签");
+        }
+    }
+    fn shell(&mut self, ui: &mut Ui, tab_action: &mut Option<TabAction>) {
         let mut disconnect = false;
         let mut lock = false;
+        let wrap_tabs = self.sess.host.is_some()
+            && ui.available_width()
+                < if self.background.is_empty() {
+                    450.
+                } else {
+                    680.
+                };
         ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = HEADER_HEIGHT;
+            ui.spacing_mut().button_padding.y = 5.;
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = HEADER_FILL;
             ui.spacing_mut().item_spacing.x = 4.;
-            if self.hide_hosts && tool(ui, "panel-left-open", "展开主机列表") {
+            if self.hide_hosts && header_tool(ui, "panel-left-open", "展开主机列表") {
                 self.hide_hosts = false;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let compact = ui.available_width() < 530.;
-                if tool(ui, "settings", "设置") {
+                if compact {
+                    ui.spacing_mut().item_spacing.x = 2.;
+                }
+                if header_tool(ui, "settings", "设置") {
                     self.settings(Page::Display);
                 }
-                lock = tool(ui, "lock", "锁定  Ctrl+Shift+L");
+                lock = header_tool(ui, "lock", "锁定  Ctrl+Shift+L");
                 self.file_toggle(ui, compact);
                 ui.separator();
                 if let Some(idx) = self.sess.host {
                     if !self.sess.ready && self.sess.conn.is_none() {
                         let reconnect = if compact {
-                            tool(ui, "rotate-cw", "重新连接")
+                            header_tool(ui, "rotate-cw", "重新连接")
                         } else {
-                            primary(ui, "重新连接")
+                            ui.button("重新连接").clicked()
                         };
                         if reconnect {
                             self.connect(idx);
                         }
                     } else {
-                        disconnect = tool(ui, "unplug", "断开连接");
+                        disconnect = header_tool(ui, "unplug", "断开连接");
                     }
-                    if tool(ui, "trash", "清屏并清除终端上下文") {
+                    if header_tool(ui, "trash", "清屏并清除终端上下文") {
                         self.sess.term.clear()
                     }
                 }
@@ -541,24 +688,19 @@ impl App {
                     ui.colored_label(MUTED, "等待确认");
                 } else if self.sess.term.busy {
                     let stop = if compact {
-                        tool(ui, "x", "停止 AI")
+                        header_tool(ui, "x", "停止 AI")
                     } else {
                         ui.button("停止 AI").clicked()
                     };
                     if stop {
-                        self.request(Request::Stop);
+                        self.sess.request(Request::Stop);
                         self.sess.term.stop();
                     }
-                    ui.spinner();
+                    ui.add(Spinner::new().size(16.));
                 }
-                if let Some(idx) = self.sess.host
-                    && ui.available_width() >= 54.
-                {
-                    let name = &self.vault.as_ref().unwrap().config.hosts[idx].name;
+                if !wrap_tabs && self.sess.host.is_some() && ui.available_width() >= 54. {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        icons::mark(ui, "terminal", 17., MUTED);
-                        ui.add(Label::new(RichText::new(name).strong()).truncate())
-                            .on_hover_text(name);
+                        self.tabs(ui, tab_action);
                     });
                 }
             });
@@ -569,22 +711,26 @@ impl App {
                 return;
             }
             self.settings(Page::Security);
-            self.notice = "请先设置主密码".into();
+            self.sess.notice = "请先设置主密码".into();
         }
         if self.sess.host.is_none() {
             self.start_page(ui);
             return;
         }
+        if wrap_tabs {
+            ui.horizontal(|ui| self.tabs(ui, tab_action));
+        }
         ui.separator();
         if disconnect {
-            self.disconnected();
-            self.notice.clear();
+            self.sess.disconnected();
+            self.sess.notice.clear();
             return;
         }
         if self.sess.ready {
             let right = ui.rect_contains_pointer(ui.available_rect_before_wrap())
                 && ui.input(|i| i.pointer.secondary_pressed());
-            let active = self.dialog.is_none()
+            let active = tab_action.is_none()
+                && self.sess.dialog.is_none()
                 && !Popup::is_any_open(ui.ctx())
                 && (right || (!self.sess.editing_path && !self.search_active));
             if right && active {
@@ -592,7 +738,11 @@ impl App {
                 self.sess.term.focus = true;
             }
             if let Some(c) = &self.sess.conn
-                && let Some(act) = self.sess.term.show(ui, &c.send, active)
+                && let Some(act) = ui
+                    .push_id(("terminal", self.sess.tab), |ui| {
+                        self.sess.term.show(ui, &c.send, active)
+                    })
+                    .inner
             {
                 self.action(act);
             }
@@ -601,7 +751,9 @@ impl App {
                 ui.spinner();
             }
             let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-            let _ = self.sess.term.show(ui, &tx, false);
+            ui.push_id(("terminal", self.sess.tab), |ui| {
+                self.sess.term.show(ui, &tx, false)
+            });
         }
     }
     fn picker(&mut self, ctx: &Context) {
@@ -612,7 +764,7 @@ impl App {
         if pos.y > ctx.content_rect().bottom() - 365. {
             pos.y -= 370.
         }
-        Area::new(Id::unique("picker"))
+        Area::new(Id::unique(("picker", self.sess.tab)))
             .order(Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -657,7 +809,7 @@ impl App {
                     });
             });
         if let Some(p) = go {
-            self.job(Job::List(p, true));
+            self.sess.job(Job::List(p, true));
         }
         if let Some(p) = add {
             let t = &mut self.sess.term;
@@ -803,14 +955,14 @@ impl App {
         let i = match self.persist_host(&mut h, self.auth, None) {
             Ok(i) => i,
             Err(e) => {
-                self.notice = e.to_string();
+                self.sess.notice = e.to_string();
                 return;
             }
         };
         self.draft = Host::default();
         self.draft.port = 22;
         self.filter.clear();
-        self.notice.clear();
+        self.sess.notice.clear();
         if connect {
             self.connect(i);
         }
@@ -1022,14 +1174,14 @@ fn header_tools_work_without_a_session() {
     click(&mut app, 27.);
     assert!(!app.hide_hosts);
     click(&mut app, 177.);
-    assert!(matches!(app.dialog.take(), Some(Dialog::Host(_))));
+    assert!(matches!(app.sess.dialog.take(), Some(Dialog::Host(_))));
     click(&mut app, 1200.);
-    assert!(!app.hide_files);
+    assert!(app.sess.files_open);
     click(&mut app, 910.);
-    assert!(app.hide_files);
+    assert!(!app.sess.files_open);
     click(&mut app, 1292.);
-    assert!(matches!(app.dialog.take(), Some(Dialog::Settings(_))));
+    assert!(matches!(app.sess.dialog.take(), Some(Dialog::Settings(_))));
     click(&mut app, 1261.);
-    assert!(matches!(app.dialog.take(), Some(Dialog::Settings(_))));
-    assert_eq!(app.notice, "请先设置主密码");
+    assert!(matches!(app.sess.dialog.take(), Some(Dialog::Settings(_))));
+    assert_eq!(app.sess.notice, "请先设置主密码");
 }

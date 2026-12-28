@@ -484,7 +484,7 @@ impl Settings {
                     close = true;
                 }
                 let msg = if self.error.is_empty() {
-                    &app.notice
+                    &app.sess.notice
                 } else {
                     &self.error
                 };
@@ -495,7 +495,7 @@ impl Settings {
             });
         });
         if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
-            app.notice.clear();
+            app.sess.notice.clear();
             true
         } else {
             false
@@ -554,7 +554,7 @@ fn settings_navigation_and_save() -> anyhow::Result<()> {
     });
     click(&mut app, pos2(810., 288.));
     click(&mut app, pos2(352., 380.));
-    let Some(Dialog::Settings(s)) = &app.dialog else {
+    let Some(Dialog::Settings(s)) = &app.sess.dialog else {
         panic!("settings closed")
     };
     assert_eq!(s.page, Page::Access);
@@ -562,7 +562,7 @@ fn settings_navigation_and_save() -> anyhow::Result<()> {
     assert!(size > 14);
     click(&mut app, pos2(573., 369.));
     click(&mut app, pos2(953., 620.));
-    assert!(app.dialog.is_none());
+    assert!(app.sess.dialog.is_none());
     let cfg = Vault::load(&path, None)?.unwrap().config;
     assert_eq!(cfg.font_size, size);
     assert!(cfg.model.access == Access::Auto);

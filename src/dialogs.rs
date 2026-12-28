@@ -152,7 +152,7 @@ impl App {
                                     .color(WARN),
                             );
                         } else {
-                            let msg = if self.sess.ready {
+                            let msg = if self.sessions().any(|s| s.ready) {
                                 "SSH 仍保持连接，解锁后可继续当前会话。"
                             } else if self.sess.host.is_some() {
                                 "会话记录已保留，解锁后可查看连接状态。"
@@ -175,7 +175,7 @@ impl App {
                                 Ok(Some(v)) => {
                                     self.vault = Some(v);
                                     self.last = Instant::now();
-                                    self.notice.clear();
+                                    self.sess.notice.clear();
                                     self.unlock_failed = false;
                                     self.sess.term.focus = true;
                                     input.surrender_focus();
@@ -189,7 +189,7 @@ impl App {
             });
     }
     pub fn modal(&mut self, ctx: &Context) {
-        let Some(mut d) = self.dialog.take() else {
+        let Some(mut d) = self.sess.dialog.take() else {
             return;
         };
         if let Dialog::Trust(fp, reply) = d {
@@ -200,7 +200,7 @@ impl App {
             if form.show(ctx, self) {
                 self.sess.term.focus = true;
             } else {
-                self.dialog = Some(Dialog::Host(form));
+                self.sess.dialog = Some(Dialog::Host(form));
             }
             return;
         }
@@ -208,7 +208,7 @@ impl App {
             if draft.show(ctx, self) {
                 self.sess.term.focus = true;
             } else {
-                self.dialog = Some(Dialog::Settings(draft));
+                self.sess.dialog = Some(Dialog::Settings(draft));
             }
             return;
         }
@@ -235,21 +235,21 @@ impl App {
                         );
                         ("删除主机", true)
                     }
-                    Dialog::Switch(i) => {
-                        close |= heading(ui, "server", "切换主机");
+                    Dialog::CloseTab(i) => {
+                        close |= heading(ui, "terminal", "关闭终端标签");
                         inset().show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            if let Some(old) = self.sess.host.and_then(|i| hosts.get(i)) {
-                                host_row(ui, old, "当前连接", MUTED);
-                                ui.separator();
-                            }
-                            host_row(ui, &hosts[*i], "目标主机", ACCENT);
+                            host_row(ui, &hosts[*i], "即将关闭", ACCENT);
                         });
-                        note(ui, "切换后会断开当前连接并清除本次终端记录。", MUTED);
-                        if self.sess.working || self.sess.term.busy {
-                            note(ui, "正在进行的文件操作或模型任务也会中止。", WARN);
+                        note(
+                            ui,
+                            "关闭后将断开此主机的连接，清除该标签的终端记录和 AI 上下文。",
+                            MUTED,
+                        );
+                        if self.session(*i).is_some_and(|s| s.working || s.term.busy) {
+                            note(ui, "当前文件操作或模型任务将中止。", WARN);
                         }
-                        ("切换并连接", false)
+                        ("关闭标签", true)
                     }
                     Dialog::Folder(name) => {
                         close |= heading(ui, "folder-plus", "新建文件夹");
@@ -281,14 +281,14 @@ impl App {
                             r.request_focus();
                         }
                         if r.changed() {
-                            self.notice.clear();
+                            self.sess.notice.clear();
                         }
                         ("创建文件夹", false)
                     }
                     _ => unreachable!(),
                 };
-                if !self.notice.is_empty() {
-                    note(ui, &self.notice, WARN);
+                if !self.sess.notice.is_empty() {
+                    note(ui, &self.sess.notice, WARN);
                 }
                 ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -309,14 +309,14 @@ impl App {
                     cfg.hosts.remove(*i);
                     match v.save(cfg, None) {
                         Ok(()) => {
-                            self.sess = Session::default();
+                            self.host_removed(*i);
                             close = true;
                         }
-                        Err(e) => self.notice = e.to_string(),
+                        Err(e) => self.sess.notice = e.to_string(),
                     }
                 }
-                Dialog::Switch(i) => {
-                    self.connect(*i);
+                Dialog::CloseTab(i) => {
+                    self.close_tab(*i);
                     return;
                 }
                 Dialog::Folder(name) => {
@@ -325,13 +325,13 @@ impl App {
                         || name.contains('/')
                         || name.contains(char::is_control)
                     {
-                        self.notice = "请填写有效的文件夹名称，不能包含路径分隔符。".into();
+                        self.sess.notice = "请填写有效的文件夹名称，不能包含路径分隔符。".into();
                     } else if self.sess.ready && !self.sess.working {
                         let cwd = self.sess.files.as_ref().map_or(".", |l| l.path.as_str());
-                        self.job(Job::Mkdir(files::join(cwd, name)));
+                        self.sess.job(Job::Mkdir(files::join(cwd, name)));
                         close = true;
                     } else {
-                        self.notice = "请等待主机连接及当前文件操作完成".into();
+                        self.sess.notice = "请等待主机连接及当前文件操作完成".into();
                     }
                 }
                 _ => unreachable!(),
@@ -339,9 +339,9 @@ impl App {
         }
         if close {
             self.sess.term.focus = true;
-            self.notice.clear();
+            self.sess.notice.clear();
         } else {
-            self.dialog = Some(d);
+            self.sess.dialog = Some(d);
         }
     }
 }
@@ -408,8 +408,8 @@ impl App {
                     .color(MUTED)
                     .size(13.),
             );
-            if !self.notice.is_empty() {
-                ui.colored_label(WARN, &self.notice);
+            if !self.sess.notice.is_empty() {
+                ui.colored_label(WARN, &self.sess.notice);
             }
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -419,20 +419,20 @@ impl App {
         });
         if cancel {
             let _ = reply.send(false);
-            self.notice.clear();
+            self.sess.notice.clear();
         } else if trust {
             let vault = self.vault.as_mut().unwrap();
             let mut cfg = vault.config.clone();
             cfg.hosts[i].pin = fingerprint.clone();
             if let Err(e) = vault.save(cfg, None) {
-                self.notice = format!("指纹保存失败 · {e}");
-                self.dialog = Some(Dialog::Trust(fingerprint, reply));
+                self.sess.notice = format!("指纹保存失败 · {e}");
+                self.sess.dialog = Some(Dialog::Trust(fingerprint, reply));
                 return;
             }
-            self.notice.clear();
+            self.sess.notice.clear();
             let _ = reply.send(true);
         } else {
-            self.dialog = Some(Dialog::Trust(fingerprint, reply));
+            self.sess.dialog = Some(Dialog::Trust(fingerprint, reply));
             return;
         }
         ctx.data_mut(|d| d.remove::<Instant>(copy_id));
@@ -598,6 +598,7 @@ impl App {
     fn document_dialog(&mut self, ctx: &Context, doc: &mut Document, mut close: bool) -> bool {
         let id = Id::unique((
             "document",
+            self.sess.tab,
             match doc {
                 Document::Archive { path, .. } | Document::Text { path, .. } => path.as_str(),
             },
@@ -685,8 +686,8 @@ impl App {
                     if !dirty {
                         *discard = false;
                     }
-                    if !self.notice.is_empty() {
-                        note(ui, &self.notice, WARN);
+                    if !self.sess.notice.is_empty() {
+                        note(ui, &self.sess.notice, WARN);
                     }
                     ui.separator();
                     let can_save = dirty && self.sess.ready && !busy;
@@ -731,8 +732,8 @@ impl App {
                     close = !busy && (close || abandon);
                     if save && can_save && !close {
                         *discard = false;
-                        self.notice.clear();
-                        self.job(Job::Save(
+                        self.sess.notice.clear();
+                        self.sess.job(Job::Save(
                             path.clone(),
                             editor.original.clone(),
                             editor.contents(),

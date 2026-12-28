@@ -266,7 +266,8 @@ impl Completer {
         }
         None
     }
-    pub fn popup(&mut self, ctx: &Context, mut pos: Pos2) -> Option<Pick> {
+    pub fn popup(&mut self, ui: &Ui, mut pos: Pos2) -> Option<Pick> {
+        let ctx = ui.ctx();
         if self.matches.is_empty() {
             return None;
         }
@@ -279,7 +280,7 @@ impl Completer {
         }
         pos.x = pos.x.min(bounds.right() - width - 22.);
         let mut picked = None;
-        let area = Area::new(Id::unique(("paths", terminal)))
+        let area = Area::new(ui.scope_id().with(("paths", terminal)))
             .order(Order::Foreground)
             .movable(false)
             .fixed_pos(pos)
