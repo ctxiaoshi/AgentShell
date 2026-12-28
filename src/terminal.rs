@@ -118,7 +118,9 @@ impl Selection {
 pub struct Terminal {
     selection: Selection,
     pub paths: crate::completion::Completer,
-    vt: Parser,
+    vt: Parser<crate::prompt::ShellSignals>,
+    pub options: crate::prompt::Options,
+    pub decoration: crate::prompt::Session,
     parts: VecDeque<Part>,
     back: String,
     dirty: bool,
@@ -238,7 +240,9 @@ impl Default for Terminal {
             offer: None,
             mention: 0,
             cursor_target: None,
-            vt: Parser::new(30, 90, 1500),
+            vt: Parser::new_with_callbacks(30, 90, 1500, Default::default()),
+            options: Default::default(),
+            decoration: Default::default(),
             line: String::new(),
             refs: vec![],
             anchor: Pos2::ZERO,
@@ -267,6 +271,9 @@ impl Terminal {
             .nth(r.into())
             .unwrap_or_default();
         self.pending = !prompt(&row);
+        if !self.pending && !s.alternate_screen() && crate::prompt::Prompt::parse(&row).is_some() {
+            self.decoration.finish(self.vt.callbacks().0);
+        }
         if let Some(run) = &mut self.running {
             run.capture.process(data);
             run.seen_line |= data.contains(&b'\n');
@@ -294,6 +301,7 @@ impl Terminal {
         self.vt.screen().size()
     }
     pub fn disconnected(&mut self) {
+        self.decoration = Default::default();
         self.stop();
         self.paths.reset();
         if self.vt.screen().alternate_screen() {
@@ -363,7 +371,7 @@ impl Terminal {
         }
         let last = self.prompt_line();
         let (r, c) = self.dimensions();
-        self.vt = Parser::new(r, c, 1500);
+        self.vt = Parser::new_with_callbacks(r, c, 1500, Default::default());
         self.vt.process(last.as_bytes());
         self.back.clear();
         self.parts.clear();
@@ -387,7 +395,7 @@ impl Terminal {
             self.parts.push_back(Part::Shell(body));
         }
         let (r, c) = self.dimensions();
-        self.vt = Parser::new(r, c, 1500);
+        self.vt = Parser::new_with_callbacks(r, c, 1500, Default::default());
         self.vt.process(last.as_bytes());
         self.back.clear();
         self.dirty = true;
@@ -448,6 +456,8 @@ impl Terminal {
             return;
         }
         *status = "已发送至终端";
+        self.decoration.start();
+        self.vt.callbacks_mut().0 = None;
         self.pending = true;
         self.running = Some(Run {
             prompt,
@@ -520,12 +530,55 @@ impl Terminal {
                 self.history.remove(0);
             }
             self.history.push(self.line.clone());
+            self.decoration.start();
+            self.vt.callbacks_mut().0 = None;
         }
         let _ = tx.send(Request::Data(format!("{}\r", self.line).into_bytes()));
         self.pending = true;
         self.reset_line();
     }
+    fn styled_prompt(&self) -> Option<crate::prompt::Prompt> {
+        let s = self.vt.screen();
+        if !self.options.styled() || self.direct() || s.hide_cursor() || s.scrollback() != 0 {
+            return None;
+        }
+        let (r, c) = s.cursor_position();
+        let (rows, cols) = s.size();
+        if s.rows(0, cols)
+            .skip(r as usize + 1)
+            .any(|v| !v.trim().is_empty())
+            || (c < cols
+                && s.rows(c, cols - c)
+                    .nth(r.into())
+                    .is_some_and(|v| !v.trim().is_empty()))
+            || r >= rows
+        {
+            return None;
+        }
+        crate::prompt::Prompt::parse(&self.prompt_line())
+    }
+    fn suggestion(&self, range: Option<text::CCursorRange>) -> Option<&str> {
+        if !self.options.styled()
+            || !self.options.suggest
+            || self.composing
+            || self.picking
+            || self.paths.visible()
+            || self.line.trim().is_empty()
+            || !self.refs.is_empty()
+            || self.index != self.history.len()
+            || !range.is_some_and(|r| {
+                r.is_empty() && usize::from(r.primary.index) == self.line.chars().count()
+            })
+        {
+            return None;
+        }
+        self.history.iter().rev().find_map(|s| {
+            s.strip_prefix(&self.line)
+                .filter(|v| !v.is_empty() && ai::redact(s) == *s)
+        })
+    }
     pub fn show(&mut self, ui: &mut Ui, tx: &Sender, active: bool) -> Option<Action> {
+        self.commands.mark_unknown = self.options.styled();
         let rect = ui.available_rect_before_wrap();
         let font = FontId::monospace(self.size);
         let (cell, line) = ui.fonts_mut(|f| {
@@ -556,7 +609,15 @@ impl Terminal {
             ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
         }
         if self.vt.screen().alternate_screen() {
-            return self.grid(ui, tx, active, cell, line, rect);
+            return self.grid(ui, tx, active, vec2(cell, line), rect, None);
+        }
+        let shell = self.styled_prompt();
+        let path = shell
+            .as_ref()
+            .filter(|_| self.options.project)
+            .and_then(|p| p.query_path());
+        if let Some((id, dir)) = self.decoration.query(path) {
+            let _ = tx.send(Request::Project(id, dir));
         }
         let ready = active && !self.direct() && self.line.is_empty();
         let auto = self.offer.as_ref().is_some_and(|p| p.0);
@@ -598,9 +659,18 @@ impl Terminal {
                     (s.cursor_position().0 as usize + 1).max(s.contents().lines().count());
                 let live = Rect::from_min_size(
                     ui.available_rect_before_wrap().min,
-                    vec2(ui.available_width(), visible as f32 * line),
+                    vec2(
+                        ui.available_width(),
+                        (visible
+                            + if shell.is_some() {
+                                self.options.rows() - 1
+                            } else {
+                                0
+                            }) as f32
+                            * line,
+                    ),
                 );
-                action = self.grid(ui, tx, active, cell, line, live);
+                action = self.grid(ui, tx, active, vec2(cell, line), live, shell.as_ref());
             });
         if let Some(value) = decision.or((auto && ready).then_some(true)) {
             self.decide(tx, value);
@@ -612,10 +682,11 @@ impl Terminal {
         ui: &mut Ui,
         tx: &Sender,
         active: bool,
-        cell_width: f32,
-        line_height: f32,
+        cell_size: Vec2,
         rect: Rect,
+        shell: Option<&crate::prompt::Prompt>,
     ) -> Option<Action> {
+        let (cell_width, line_height) = (cell_size.x, cell_size.y);
         let (rows, cols) = self.dimensions();
         let response = ui
             .allocate_rect(rect, Sense::click_and_drag())
@@ -637,6 +708,9 @@ impl Terminal {
         let point = |r: u16, c: u16| rect.min + vec2(c as f32 * cell_width, r as f32 * line_height);
         let (r, c) = s.cursor_position();
         for (y, row) in s.rows(0, cols).enumerate() {
+            if y == r as usize && shell.is_some() {
+                continue;
+            }
             let mut colors = Vec::new();
             if !s.alternate_screen()
                 && let Some(end) = crate::commands::prompt_end(&row)
@@ -692,7 +766,19 @@ impl Terminal {
         if s.scrollback() != 0 {
             return None;
         }
-        let pos = point(r, c.min(cols - 1));
+        let pos = if let Some(shell) = shell {
+            let bounds = Rect::from_min_max(point(r, 0), rect.max);
+            self.options.paint(
+                &pen,
+                bounds,
+                self.size,
+                line_height,
+                shell,
+                &self.decoration.metrics,
+            )
+        } else {
+            point(r, c.min(cols - 1))
+        };
         if raw || self.busy {
             self.paths.reset();
             if !s.hide_cursor() {
@@ -730,6 +816,17 @@ impl Terminal {
             {
                 self.cursor_target = Some(pick.apply(&mut self.line));
                 self.focus = true;
+            }
+            if shell.is_some()
+                && self.cursor_target.is_none()
+                && let Some(suffix) = self.suggestion(
+                    TextEdit::load_state(ui.ctx(), id).and_then(|state| state.cursor.char_range()),
+                )
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
+            {
+                let suffix = suffix.to_owned();
+                self.line.push_str(&suffix);
+                self.cursor_target = Some(self.line.chars().count());
             }
             let mut interrupt = false;
             ui.input_mut(|i| {
@@ -864,6 +961,21 @@ impl Terminal {
             }
         } else {
             self.paths.reset();
+        }
+        if focused
+            && shell.is_some()
+            && let Some(suffix) = self.suggestion(out.cursor_range)
+        {
+            let x = self.anchor.x;
+            if x < area.right() {
+                pen.with_clip_rect(area.intersect(pen.clip_rect())).text(
+                    pos2(x, out.galley_pos.y),
+                    Align2::LEFT_TOP,
+                    suffix,
+                    FontId::monospace(self.size),
+                    Color32::from_rgb(118, 126, 140),
+                );
+            }
         }
         if focused && !self.composing && ui.input(|i| i.key_pressed(Key::Enter)) {
             self.picking = false;
@@ -1193,4 +1305,65 @@ fn history_places_caret_after_unicode_and_restores_unsent_line() {
     frame(&mut t, vec![key(Key::ArrowDown)]);
     frame(&mut t, vec![Event::Text("3".into())]);
     assert_eq!(t.line, "draft3");
+}
+
+#[test]
+fn themed_prompt_preserves_pty_and_history() {
+    use crate::prompt::Style;
+    let ctx = Context::default();
+    let mut t = Terminal::default();
+    t.output(b"dev@host:~/app$ ");
+    assert!(t.styled_prompt().is_none());
+    t.options.style = Style::Powerline;
+    t.history = vec!["git status".into(), "git config token secret".into()];
+    t.reset_line();
+    assert!(t.styled_prompt().is_some());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let frame = |t: &mut Terminal, events| {
+        let mut output = ctx.run_ui(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(840., 500.))),
+                ..Default::default()
+            },
+            |ui| {
+                t.show(ui, &tx, true);
+            },
+        );
+        output.textures_delta.clear();
+    };
+    frame(&mut t, vec![]);
+    frame(&mut t, vec![Event::Text("git".into())]);
+    frame(
+        &mut t,
+        vec![Event::Key {
+            key: Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert_eq!(t.line, "git status");
+    while let Ok(req) = rx.try_recv() {
+        assert!(matches!(req, Request::Resize(..)));
+    }
+    t.execute(&tx);
+    assert!(matches!(rx.try_recv(),Ok(Request::Data(data)) if data == b"git status\r"));
+    t.output(b"git status\r\n100%");
+    assert!(t.decoration.metrics.elapsed.is_none());
+    t.output(b"\r\n\x1b]133;D;1\x07dev@host:~/app$ ");
+    assert!(t.decoration.metrics.elapsed.is_some());
+    assert_eq!(t.decoration.metrics.exit, Some(1));
+    assert!(t.context(4096).contains("dev@host:~/app$ git status"));
+    assert!(!t.context(4096).contains("exit 1"));
+    t.options.project = true;
+    frame(&mut t, vec![]);
+    frame(&mut t, vec![]);
+    assert!(matches!(rx.try_recv(), Ok(Request::Project(_, dir)) if dir == "~/app"));
+    assert!(rx.try_recv().is_err());
+    t.output(b"sudo pwd\r\nPassword: ");
+    assert!(t.styled_prompt().is_none());
+    t.output(b"\x1b[?1049hdev@host:~$ ");
+    assert!(t.direct() && t.styled_prompt().is_none());
 }

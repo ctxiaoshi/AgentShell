@@ -291,7 +291,41 @@ async fn ssh_sftp_and_assistant() -> Result<()> {
         }
     })
     .await?;
-    app.vault = Vault::load(&app.store, Some("example"))?;
+    let ctx = Context::default();
+    theme(&ctx);
+    let unlock = |app: &mut App, password: &str| {
+        let mut frame = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 600.))),
+                events: if password.is_empty() {
+                    vec![]
+                } else {
+                    vec![
+                        Event::Paste(password.into()),
+                        Event::Key {
+                            key: Key::Enter,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]
+                },
+                ..Default::default()
+            },
+            |ui| {
+                if app.vault.is_none() {
+                    app.unlock_ui(ui)
+                }
+            },
+        );
+        frame.textures_delta.clear();
+    };
+    unlock(&mut app, "");
+    unlock(&mut app, "wrong");
+    assert!(app.unlock_failed && app.password.is_empty() && app.vault.is_none());
+    unlock(&mut app, "example");
+    assert!(!app.unlock_failed && app.password.is_empty() && app.vault.is_some());
     assert!(app.sess.ready && app.sess.term.context(1000).contains("retained"));
     assert!(
         matches!(app.dialog,Some(Dialog::Document(Document::Text{ref editor,..})) if editor.contents()=="unsaved")
@@ -345,6 +379,7 @@ fn settings_and_lock_render() -> Result<()> {
     assert!(home.contains("主机列表") && home.contains("新建 SSH 连接"));
     for (page, expected) in [
         (Page::Display, "实时预览"),
+        (Page::Theme, "Powerline"),
         (Page::Model, "模型名称"),
         (Page::Access, "完全控制"),
         (Page::Security, "自动锁定"),

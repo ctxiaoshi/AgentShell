@@ -44,6 +44,8 @@ pub struct Config {
     pub idle_minutes: u32,
     #[serde(default)]
     pub font_size: u8,
+    #[serde(default)]
+    pub prompt: crate::prompt::Options,
 }
 impl Config {
     pub fn terminal_size(&self) -> u8 {

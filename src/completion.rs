@@ -186,6 +186,9 @@ impl Pick {
     }
 }
 impl Completer {
+    pub fn visible(&self) -> bool {
+        !self.matches.is_empty()
+    }
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -238,9 +241,7 @@ impl Completer {
         Some(pick)
     }
     pub fn keys(&mut self, ctx: &Context) -> Option<Pick> {
-        if self.query.is_none() {
-            return None;
-        }
+        self.query.as_ref()?;
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         if key(Key::Escape) {
             self.reset();

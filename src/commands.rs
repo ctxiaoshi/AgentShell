@@ -15,7 +15,10 @@ else
 fi"#;
 
 #[derive(Default)]
-pub struct Commands(Option<HashSet<String>>);
+pub struct Commands {
+    names: Option<HashSet<String>>,
+    pub mark_unknown: bool,
+}
 impl Commands {
     pub fn parse(data: &[u8]) -> Self {
         let names: HashSet<_> = String::from_utf8_lossy(data)
@@ -28,11 +31,14 @@ impl Commands {
             })
             .map(str::to_owned)
             .collect();
-        Self((!names.is_empty()).then_some(names))
+        Self {
+            names: (!names.is_empty()).then_some(names),
+            mark_unknown: false,
+        }
     }
     fn known(&self, word: &str) -> bool {
         BUILTINS.split_whitespace().any(|v| v == word)
-            || self.0.as_ref().map_or_else(
+            || self.names.as_ref().map_or_else(
                 || ai::COMMON.split_whitespace().any(|v| v == word),
                 |set| set.contains(word),
             )
@@ -59,7 +65,16 @@ impl Commands {
                 FLAG
             } else if command && !word.contains('=') {
                 command = matches!(word, "sudo" | "env" | "command" | "exec" | "time" | "nohup");
-                if self.known(word) { VALID } else { INK }
+                if self.known(word) {
+                    VALID
+                } else if self.mark_unknown
+                    && self.names.is_some()
+                    && !word.contains(['/', '$', '\\', '\'', '"'])
+                {
+                    Color32::from_rgb(255, 136, 136)
+                } else {
+                    INK
+                }
             } else {
                 INK
             };

@@ -70,36 +70,122 @@ impl App {
         CentralPanel::default()
             .frame(Frame::new().fill(BG))
             .show(ui, |ui| {
-                ui.add_space(ui.available_height() * 0.3);
-                ui.vertical_centered(|ui| {
-                    icons::logo(ui, 48.);
-                    ui.label(RichText::new("AgentShell").size(26.).strong().color(ACCENT));
-                    ui.label("已锁定，请输入主密码");
-                    ui.add_space(8.);
-                    let r = ui
-                        .add(
-                            TextEdit::singleline(&mut self.password)
-                                .password(true)
-                                .desired_width(285.)
-                                .hint_text("主密码"),
-                        )
-                        .paste_on_right_click();
-                    r.request_focus();
-                    if primary(ui, "解锁") || ui.input(|i| i.key_pressed(Key::Enter)) {
-                        match Vault::load(&self.store, Some(&self.password)) {
-                            Ok(v) => {
-                                self.vault = v;
-                                self.last = Instant::now();
-                                self.notice.clear();
-                            }
-                            Err(e) => self.notice = format!("{e:#}"),
+                let rect = ui.max_rect();
+                let pen = ui.painter();
+                let panel = Rect::from_center_size(rect.center(), vec2(424., 268.));
+                // A faint grid keeps the locked surface distinct without exposing the session.
+                for x in 0..=(rect.width() / 24.) as i32 {
+                    for y in 0..=(rect.height() / 24.) as i32 {
+                        let pt = rect.min + vec2(x as f32 * 24., y as f32 * 24.);
+                        if !panel.contains(pt) {
+                            pen.circle_filled(pt, 0.9, Color32::from_rgb(41, 43, 48));
                         }
-                        self.password.zeroize();
                     }
-                    if !self.notice.is_empty() {
-                        ui.colored_label(WARN, "解锁失败，请检查主密码和配置文件。");
-                    }
-                });
+                }
+                let mut card = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt("unlock-card")
+                        .max_rect(panel)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(11.)
+                    .stroke(Stroke::new(1., BORDER))
+                    .shadow(ui.visuals().popup_shadow)
+                    .inner_margin(Margin::symmetric(26, 24))
+                    .show(&mut card, |ui| {
+                        ui.set_width(370.);
+                        ui.spacing_mut().item_spacing.y = 10.;
+                        ui.horizontal(|ui| {
+                            icons::logo(ui, 43.);
+                            ui.add_space(3.);
+                            ui.label(RichText::new("AgentShell").size(21.).strong());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new("已锁定").size(13.).color(ACCENT));
+                                icons::mark(ui, "lock", 15., ACCENT);
+                            });
+                        });
+                        ui.add_space(2.);
+                        ui.separator();
+                        ui.label(RichText::new("主密码").strong());
+                        let frame = inset()
+                            .inner_margin(Margin {
+                                left: 38,
+                                right: 12,
+                                top: 12,
+                                bottom: 12,
+                            })
+                            .stroke(Stroke::new(
+                                1.,
+                                if self.unlock_failed {
+                                    WARN
+                                } else {
+                                    ACCENT.gamma_multiply(0.72)
+                                },
+                            ));
+                        let input = ui
+                            .add(
+                                TextEdit::singleline(&mut self.password)
+                                    .id_salt("unlock-password")
+                                    .password(true)
+                                    .frame(frame)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("请输入主密码"),
+                            )
+                            .paste_on_right_click();
+                        icons::draw(
+                            ui.painter(),
+                            "key",
+                            input.rect.left_center() + vec2(19., 0.),
+                            16.,
+                            MUTED,
+                        );
+                        if input.changed() {
+                            self.unlock_failed = false;
+                        }
+                        input.request_focus();
+                        if self.unlock_failed {
+                            ui.label(
+                                RichText::new("解锁失败，请检查主密码和配置文件。")
+                                    .size(13.)
+                                    .color(WARN),
+                            );
+                        } else {
+                            let msg = if self.sess.ready {
+                                "SSH 仍保持连接，解锁后可继续当前会话。"
+                            } else if self.sess.host.is_some() {
+                                "会话记录已保留，解锁后可查看连接状态。"
+                            } else {
+                                "解锁后可访问已加密的主机和设置。"
+                            };
+                            ui.label(RichText::new(msg).size(13.).color(MUTED));
+                        }
+                        ui.add_space(2.);
+                        let button = ui.add_sized(
+                            [370., 41.],
+                            Button::new(RichText::new("解锁").size(15.).strong().color(BG))
+                                .fill(ACCENT)
+                                .corner_radius(6.),
+                        );
+                        if button.clicked()
+                            || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                        {
+                            match Vault::load(&self.store, Some(&self.password)) {
+                                Ok(Some(v)) => {
+                                    self.vault = Some(v);
+                                    self.last = Instant::now();
+                                    self.notice.clear();
+                                    self.unlock_failed = false;
+                                    self.sess.term.focus = true;
+                                    input.surrender_focus();
+                                }
+                                _ => self.unlock_failed = true,
+                            }
+                            self.password.zeroize();
+                            ui.ctx().request_repaint();
+                        }
+                    });
             });
     }
     pub fn modal(&mut self, ctx: &Context) {

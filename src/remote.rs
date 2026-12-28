@@ -19,6 +19,7 @@ enum Work {
     Suggest(String, bool),
 }
 pub enum Request {
+    Project(u64, String),
     Suggest(String, bool),
     Usage(String),
     Data(Vec<u8>),
@@ -33,6 +34,7 @@ pub enum Request {
     Stop,
 }
 pub enum Event {
+    Project(u64, crate::prompt::Project),
     Candidates(String, bool, Vec<files::Entry>),
     Usage(String, Option<Usage>),
     Trust(String, oneshot::Sender<bool>),
@@ -210,15 +212,17 @@ async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Resul
                 .await;
         }
     });
+    let project_ssh = ssh.clone();
+    let mut project_task: Option<tokio::task::AbortHandle> = None;
     let usage_ssh = ssh.clone();
     let mut usage_task: Option<tokio::task::AbortHandle> = None;
     let events = tx.clone();
     tasks.spawn(async move {
         loop {
-            if let Ok(Ok(stats)) = timeout(Duration::from_secs(10), sample(&ssh)).await {
-                if events.send(Event::Stats(stats)).await.is_err() {
-                    break;
-                }
+            if let Ok(Ok(stats)) = timeout(Duration::from_secs(10), sample(&ssh)).await
+                && events.send(Event::Stats(stats)).await.is_err()
+            {
+                break;
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
@@ -239,6 +243,17 @@ async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Resul
                 Some(Request::Resize(w,h))=>ch.window_change(w.into(),h.into(),0,0).await?,
                 Some(Request::Files(job))=>{let _=file_tx.send(Work::File(job));}
                 Some(Request::Suggest(path,term))=>{let _=file_tx.send(Work::Suggest(path,term));}
+                Some(Request::Project(id,path))=>{
+                    if let Some(old)=project_task.take(){old.abort();}
+                    let (ssh,events)=(project_ssh.clone(),tx.clone());
+                    project_task=Some(tasks.spawn(async move{
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        if let Some(cmd)=project_command(&path)
+                            && let Ok(Ok(data))=timeout(Duration::from_secs(4),collect(&ssh,&cmd,4096)).await {
+                            let _=events.send(Event::Project(id,parse_project(&data))).await;
+                        }
+                    }));
+                }
                 Some(Request::Usage(path))=>{
                     if let Some(old)=usage_task.take(){old.abort();}
                     let (ssh,events)=(usage_ssh.clone(),tx.clone());
@@ -460,4 +475,89 @@ async fn enter_sends_question_once_without_review() -> Result<()> {
     app.action(Action::Submit(Route::Ask));
     assert!(rx.try_recv().is_err());
     Ok(())
+}
+
+// The path originates in untrusted terminal text. Accept only an absolute or
+// home-relative path and pass it as a single literal argument, never as code.
+fn project_command(path: &str) -> Option<String> {
+    if path.len() > 2048 || path.contains(char::is_control) {
+        return None;
+    }
+    let quote = |p: &str| format!("'{}'", p.replace('\'', r"'\''"));
+    let dir = if path == "~" {
+        r#""$HOME""#.into()
+    } else if let Some(s) = path.strip_prefix("~/") {
+        format!(r#""$HOME"/{}"#, quote(s))
+    } else if path.starts_with('/') {
+        quote(path)
+    } else {
+        return None;
+    };
+    Some(format!(
+        r#"cd {dir} 2>/dev/null || exit 1
+export LC_ALL=C GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1
+for f in .python-version .nvmrc .node-version rust-toolchain; do
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    printf '%s ' "$f"; head -c 48 "$f" 2>/dev/null | head -n 1; printf '\n'; break
+  fi
+done
+if command -v git >/dev/null 2>&1; then
+  git --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=false status --porcelain=v1 --branch --ignore-submodules=all 2>/dev/null | head -n 2 | cut -c 1-180
+fi"#
+    ))
+}
+
+fn parse_project(bytes: &[u8]) -> crate::prompt::Project {
+    let mut info = crate::prompt::Project::default();
+    let data = String::from_utf8_lossy(bytes);
+    let mut lines = data.lines();
+    while let Some(line) = lines.next() {
+        if let Some(branch) = line.strip_prefix("## ") {
+            let branch = branch
+                .trim_start_matches("No commits yet on ")
+                .trim_start_matches("Initial commit on ")
+                .split("...")
+                .next()
+                .unwrap_or("");
+            if !branch.contains(char::is_control) && !branch.contains(['\u{202d}', '\u{202e}']) {
+                info.branch = branch.to_string();
+                info.changed = lines.next().is_some_and(|l| !l.is_empty());
+            }
+            break;
+        }
+        if let Some((file, version)) = line.split_once(' ') {
+            let name = match file {
+                ".nvmrc" | ".node-version" => "Node",
+                ".python-version" => "Python",
+                "rust-toolchain" => "Rust",
+                _ => continue,
+            };
+            let v = version.trim();
+            if !v.is_empty()
+                && v.len() <= 32
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+            {
+                info.version = format!("{name} {v}");
+            }
+        }
+    }
+    info
+}
+
+#[test]
+fn project_details_are_read_only_and_scoped() {
+    assert!(project_command("here").is_none());
+    assert!(project_command("/tmp\nwhoami").is_none());
+    let cmd = project_command("~/test's $(echo foo)").unwrap();
+    assert_eq!(
+        cmd.lines().next(),
+        Some(r#"cd "$HOME"/'test'\''s $(echo foo)' 2>/dev/null || exit 1"#)
+    );
+    assert!(cmd.contains("--no-optional-locks"));
+    let p = parse_project(b".nvmrc 22.10.0\n\n## main...origin/main [ahead 1]\n M app.js\n");
+    assert_eq!(p.branch, "main");
+    assert_eq!(p.version, "Node 22.10.0");
+    assert!(p.changed);
+    assert_eq!(parse_project(b""), Default::default());
 }

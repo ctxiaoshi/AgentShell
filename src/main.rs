@@ -9,6 +9,7 @@ mod host;
 mod icons;
 mod markdown;
 mod panels;
+mod prompt;
 mod remote;
 mod settings;
 mod terminal;
@@ -144,6 +145,7 @@ struct App {
     store: PathBuf,
     vault: Option<Vault>,
     password: String,
+    unlock_failed: bool,
     sess: Session,
     dialog: Option<Dialog>,
     notice: String,
@@ -165,6 +167,7 @@ impl App {
             store,
             vault,
             password: String::new(),
+            unlock_failed: !notice.is_empty(),
             sess: Session::default(),
             dialog: None,
             notice,
@@ -187,6 +190,7 @@ impl App {
         }
         self.vault = None;
         self.password.zeroize();
+        self.unlock_failed = false;
         self.notice.clear();
         ctx.memory_mut(|m| m.data.clear());
         ctx.request_repaint();
@@ -256,6 +260,7 @@ impl App {
                     }
                 }
                 Message::Commands(names) => self.sess.term.commands = names,
+                Message::Project(id, info) => self.sess.term.decoration.receive(id, info),
                 Message::Output(b) => self.sess.term.output(&b),
                 Message::Stats(v) => self.sess.stats = Some(v),
                 Message::Candidates(dir, terminal, entries) => {
@@ -434,7 +439,9 @@ impl eframe::App for App {
         if self.sess.conn.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(32))
         }
-        self.sess.term.size = self.vault.as_ref().unwrap().config.terminal_size() as f32;
+        let cfg = &self.vault.as_ref().unwrap().config;
+        self.sess.term.size = cfg.terminal_size() as f32;
+        self.sess.term.options = cfg.prompt;
         self.panels(ui);
         if self.vault.is_some() {
             self.modal(ui.ctx());

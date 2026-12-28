@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
     Display,
+    Theme,
     Model,
     Access,
     Security,
@@ -13,6 +14,7 @@ impl Page {
     fn info(self) -> (&'static str, &'static str) {
         match self {
             Self::Display => ("terminal", "终端显示"),
+            Self::Theme => ("monitor", "终端主题"),
             Self::Model => ("server", "模型服务"),
             Self::Access => ("shield-check", "命令权限"),
             Self::Security => ("lock", "密码与锁定"),
@@ -27,6 +29,7 @@ pub struct Settings {
     output_tokens: String,
     minutes: u32,
     font: u8,
+    prompt: prompt::Options,
     current: Zeroizing<String>,
     new_password: Zeroizing<String>,
     confirm: Zeroizing<String>,
@@ -112,6 +115,7 @@ impl Settings {
             model,
             minutes: config.idle_minutes,
             font: config.terminal_size(),
+            prompt: config.prompt,
             current: Default::default(),
             new_password: Default::default(),
             confirm: Default::default(),
@@ -151,6 +155,7 @@ impl Settings {
         cfg.model = self.model.clone();
         cfg.idle_minutes = self.minutes;
         cfg.font_size = self.font;
+        cfg.prompt = self.prompt;
         vault.save(
             cfg,
             (!self.new_password.is_empty()).then_some(self.new_password.as_str()),
@@ -165,7 +170,13 @@ impl Settings {
         });
         ui.add_space(14.);
         ui.spacing_mut().item_spacing.y = 4.;
-        for page in [Page::Display, Page::Model, Page::Access, Page::Security] {
+        for page in [
+            Page::Display,
+            Page::Theme,
+            Page::Model,
+            Page::Access,
+            Page::Security,
+        ] {
             let (icon, title) = page.info();
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 39.), Sense::click());
             if r.clicked() {
@@ -438,6 +449,7 @@ impl Settings {
                     ui.spacing_mut().item_spacing.y = 11.;
                     match self.page {
                         Page::Display => self.display(ui),
+                        Page::Theme => self.themes(ui),
                         Page::Model => self.model(ui),
                         Page::Access => self.access(ui),
                         Page::Security => {
@@ -541,7 +553,7 @@ fn settings_navigation_and_save() -> anyhow::Result<()> {
         }
     });
     click(&mut app, pos2(810., 288.));
-    click(&mut app, pos2(352., 337.));
+    click(&mut app, pos2(352., 380.));
     let Some(Dialog::Settings(s)) = &app.dialog else {
         panic!("settings closed")
     };
@@ -585,5 +597,176 @@ fn context_preferences_round_trip() -> anyhow::Result<()> {
     );
     let old: Model = serde_json::from_str(r#"{"name":"demo","key":"","url":"","limit":12000}"#)?;
     assert_eq!((old.input_tokens, old.output_tokens), (None, None));
+    Ok(())
+}
+
+impl Settings {
+    fn themes(&mut self, ui: &mut Ui) {
+        use prompt::{Metrics, Project, Prompt, Style};
+        let options = &mut self.prompt;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            let width = (ui.available_width() - 18.) / 4.;
+            for style in Style::ALL {
+                let active = style == options.style;
+                let btn = Button::new(RichText::new(style.label()).color(if active {
+                    ACCENT
+                } else {
+                    INK
+                }))
+                .fill(if active { SELECTED } else { BG })
+                .corner_radius(5.)
+                .stroke(Stroke::new(1., if active { ACCENT } else { BORDER }));
+                if ui.add_sized([width, 35.], btn).clicked() {
+                    options.style = style;
+                }
+            }
+        });
+        let size = self.font as f32;
+        let line = (size * 1.47).ceil();
+        dialogs::inset().inner_margin(15).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                caption(ui, "实时预览");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    caption(ui, "示例数据")
+                });
+            });
+            let (rect, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), (line * 2.).max(54.)),
+                Sense::hover(),
+            );
+            let p = ui.painter_at(rect);
+            let y = rect.center().y - options.rows() as f32 * line / 2.;
+            let pt = if !options.styled() {
+                let r = p.text(
+                    pos2(rect.left(), y),
+                    Align2::LEFT_TOP,
+                    "dev@node:~/app$ ",
+                    FontId::monospace(size),
+                    ACCENT,
+                );
+                r.right_top()
+            } else {
+                let metrics = Metrics {
+                    elapsed: Some(Duration::from_millis(128)),
+                    exit: Some(0),
+                    project: Project {
+                        branch: "main".into(),
+                        changed: true,
+                        version: "Node 22".into(),
+                    },
+                };
+                options.paint(
+                    &p,
+                    Rect::from_min_max(pos2(rect.left(), y), rect.max),
+                    size,
+                    line,
+                    &Prompt::parse("dev@node:~/app$ ").unwrap(),
+                    &metrics,
+                )
+            };
+            let x = p
+                .text(
+                    pt,
+                    Align2::LEFT_TOP,
+                    "git",
+                    FontId::monospace(size),
+                    Color32::from_rgb(111, 232, 176),
+                )
+                .right();
+            if options.suggest && options.styled() {
+                p.text(
+                    pos2(x, pt.y),
+                    Align2::LEFT_TOP,
+                    " status",
+                    FontId::monospace(size),
+                    MUTED,
+                );
+            }
+            p.vline(x + 1., pt.y..=pt.y + size + 3., Stroke::new(1.5, ACCENT));
+        });
+        let enabled = options.styled();
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("提示符配色");
+                ui.add_space(4.);
+                for rgb in prompt::COLORS {
+                    let color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    let (r, res) = ui.allocate_exact_size(vec2(24., 26.), Sense::click());
+                    if res.clicked() {
+                        options.accent = rgb;
+                    }
+                    ui.painter().circle_filled(r.center(), 8., color);
+                    if options.accent == rgb || res.hovered() {
+                        ui.painter()
+                            .circle_stroke(r.center(), 11., Stroke::new(1.3, color));
+                    }
+                    res.on_hover_cursor(CursorIcon::PointingHand);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.link("恢复默认").clicked() {
+                        *options = prompt::Options {
+                            style: options.style,
+                            ..Default::default()
+                        };
+                    }
+                });
+            });
+            ui.separator();
+            ui.columns(2, |cols| {
+                for (col, label, on) in [
+                    (0, "显示用户和主机", &mut options.identity),
+                    (1, "命令耗时与状态", &mut options.timing),
+                    (0, "历史建议  ·  → 补全", &mut options.suggest),
+                    (1, "Git 与项目版本", &mut options.project),
+                ] {
+                    cols[col].horizontal(|ui| {
+                        ui.label(label);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(8.);
+                            switch(ui, on);
+                        });
+                    });
+                }
+            });
+        });
+        caption(
+            ui,
+            if !enabled {
+                "保留远端提示符。选择其他主题可自定义样式，无须安装插件或修改 Shell。"
+            } else if options.project {
+                "通过独立 SSH 通道查询 Git 和项目版本文件。星号表示有未提交的修改。"
+            } else {
+                "仅在本机绘制。远端未提供退出码时只显示耗时，交互程序保留原样。"
+            },
+        );
+    }
+}
+
+#[test]
+fn theme_draft_roundtrip() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("vault.json");
+    let mut app = App::new(path.clone());
+    let vault = app.vault.as_mut().unwrap();
+    let mut draft = Settings::new(Page::Theme, &vault.config);
+    assert_eq!(draft.prompt.style, prompt::Style::Native);
+    draft.prompt.style = prompt::Style::Powerline;
+    draft.prompt.accent = prompt::COLORS[3];
+    draft.prompt.project = true;
+    draft.prompt.identity = false;
+    assert_eq!(vault.config.prompt.style, prompt::Style::Native);
+    draft.save(vault, &path)?;
+    assert_eq!(
+        Vault::load(&path, None)?.unwrap().config.prompt,
+        draft.prompt
+    );
+    let mut old = serde_json::to_value(&vault.config)?;
+    old.as_object_mut().unwrap().remove("prompt");
+    assert_eq!(
+        serde_json::from_value::<vault::Config>(old)?.prompt,
+        prompt::Options::default()
+    );
     Ok(())
 }
