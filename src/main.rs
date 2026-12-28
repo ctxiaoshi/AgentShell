@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ai;
+mod commands;
 mod completion;
 mod dialogs;
+mod editor;
 mod files;
 mod host;
 mod icons;
@@ -20,7 +22,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use terminal::{Action, Mode, Terminal};
+use terminal::{Action, Terminal};
 use tokio::sync::oneshot;
 use vault::{Host, Model, Vault};
 use zeroize::Zeroize;
@@ -136,7 +138,6 @@ struct Session {
     measuring: bool,
     waiting: std::collections::VecDeque<Dialog>,
     question: String,
-    preview: Option<String>,
     working: bool,
 }
 struct App {
@@ -254,6 +255,7 @@ impl App {
                         self.refresh()
                     }
                 }
+                Message::Commands(names) => self.sess.term.commands = names,
                 Message::Output(b) => self.sess.term.output(&b),
                 Message::Stats(v) => self.sess.stats = Some(v),
                 Message::Candidates(dir, terminal, entries) => {
@@ -327,9 +329,6 @@ impl App {
                             self.notice = s;
                             self.refresh();
                         }
-                        Change::Prepared(t) => {
-                            self.sess.preview = Some(t);
-                        }
                     }
                 }
             }
@@ -337,18 +336,6 @@ impl App {
     }
     fn action(&mut self, act: Action) {
         match act {
-            Action::Send => {
-                if let Some(prompt) = self.sess.preview.take() {
-                    let model = self.vault.as_ref().unwrap().config.model.clone();
-                    self.request(Request::Ask(model, prompt));
-                    self.sess.term.busy = true;
-                    self.sess.term.reset_line();
-                }
-            }
-            Action::Cancel => {
-                self.sess.preview = None;
-                self.sess.term.focus = true;
-            }
             Action::Pick => {
                 if let Some(l) = &self.sess.files {
                     self.sess.picker = Some(Listing {
@@ -371,15 +358,26 @@ impl App {
                     self.notice = "请先设置模型地址和名称".into();
                     return;
                 }
+                let Some(conn) = self.sess.conn.as_ref() else {
+                    return;
+                };
                 let t = &mut self.sess.term;
-                self.sess.question = t.line.clone();
-                let job = Job::Context {
+                if t.busy || !self.sess.ready {
+                    return;
+                }
+                let request = Request::Ask {
                     model: m.clone(),
                     question: t.line.clone(),
                     history: t.context(usize::MAX),
                     paths: t.refs.clone(),
                 };
-                self.job(job);
+                if conn.send.send(request).is_err() {
+                    self.notice = "连接已关闭，提问未发送".into();
+                    return;
+                }
+                self.sess.question = t.line.clone();
+                t.busy = true;
+                t.reset_line();
             }
         }
     }
@@ -452,6 +450,7 @@ fn main() -> eframe::Result {
         .join("vault.json");
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
+            .with_icon(icons::app_icon())
             .with_drag_and_drop(true)
             .with_inner_size([1320., 820.])
             .with_min_inner_size([990., 660.]),

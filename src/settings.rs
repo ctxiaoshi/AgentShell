@@ -247,18 +247,27 @@ impl Settings {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 3.;
-                markdown::shell(ui, "dev@host:~$ ls -1\nbuild_01.log", size);
+                markdown::shell(
+                    ui,
+                    "dev@host:~$ ls -1\nbuild_01.log",
+                    size,
+                    &Default::default(),
+                );
                 markdown::assistant(
                     ui,
                     "日志文件是 \u{60}build_01.log\u{60}。",
                     None,
                     size,
                     false,
+                    &Default::default(),
                 );
             });
     }
     fn model(&mut self, ui: &mut Ui) {
-        caption(ui, "支持兼容 Chat Completions 的服务。");
+        caption(
+            ui,
+            "回车提问会直接发送近期终端输出和所选附件，请使用可信的模型服务。",
+        );
         ui.add_space(4.);
         input(
             ui,
@@ -297,17 +306,8 @@ impl Settings {
     fn access(&mut self, ui: &mut Ui) {
         caption(ui, "适用于所有主机。模型命令在当前终端执行。");
         ui.add_space(3.);
-        for (a, desc) in [
-            (Access::Manual, "逐条查看命令，点击「立即执行」后才会运行。"),
-            (
-                Access::Auto,
-                "只读白名单内的命令自动运行，其余命令逐条确认。",
-            ),
-            (
-                Access::Full,
-                "可直接修改或删除文件，权限与当前 SSH 用户相同。",
-            ),
-        ] {
+        for a in Access::OPTIONS {
+            let desc = a.description();
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 72.), Sense::click());
             if r.clicked() {
                 self.model.access = a;

@@ -111,6 +111,8 @@ impl server::Handler for Server {
         s.channel_success(id)?;
         if cmd == b"pwd" {
             panic!("model command used a separate exec channel")
+        } else if cmd == crate::commands::LIST.as_bytes() {
+            s.data(id, b"ls\nmy-remote-cli\n".to_vec())?;
         } else if String::from_utf8_lossy(cmd).contains("du -skx") {
             s.data(id, b"128\t.\n0\n512\n".to_vec())?
         } else {
@@ -153,6 +155,7 @@ async fn ssh_sftp_and_assistant() -> Result<()> {
             let n = socket.read(&mut buf).await.unwrap();
             let body = String::from_utf8_lossy(&buf[..n]);
             assert!(body.starts_with("POST /v1/chat/completions"));
+            assert!(body.contains("test prompt") && body.contains("recent terminal output"));
             if result == "done" {
                 assert!(body.contains("/working-dir"))
             }
@@ -190,7 +193,12 @@ async fn ssh_sftp_and_assistant() -> Result<()> {
                     conn.send.send(Request::Usage("/demo".into())).unwrap();
                     conn.send.send(Request::Suggest("~/".into(), true)).unwrap();
                     conn.send
-                        .send(Request::Ask(model.clone(), "test prompt".into()))
+                        .send(Request::Ask {
+                            model: model.clone(),
+                            question: "test prompt".into(),
+                            history: "recent terminal output".into(),
+                            paths: vec![],
+                        })
                         .unwrap();
                 }
                 Message::Output(v) => {
@@ -203,6 +211,11 @@ async fn ssh_sftp_and_assistant() -> Result<()> {
                     if v.windows(5).any(|s| s == b"hello") {
                         flags |= 2;
                     }
+                }
+                Message::Commands(names) => {
+                    let job = names.job("my-remote-cli --arg", 14.);
+                    assert_ne!(job.sections[0].format.color, INK);
+                    flags |= 512;
                 }
                 Message::Stats(s) => {
                     assert_eq!(s.ram, 80.);
@@ -239,14 +252,14 @@ async fn ssh_sftp_and_assistant() -> Result<()> {
                 Message::Error(e) | Message::End(e) => panic!("{e}"),
                 _ => {}
             }
-            if flags == 511 {
+            if flags == 1023 {
                 break;
             }
         }
     })
     .await
     .unwrap_or_else(|_| panic!("observed events mask: {flags}"));
-    assert_eq!(flags, 511);
+    assert_eq!(flags, 1023);
     mock.await?;
     // Lock while the authenticated SSH connection is live. The remote peer accepts only one connection.
     let dir = tempfile::tempdir()?;
@@ -262,8 +275,7 @@ async fn ssh_sftp_and_assistant() -> Result<()> {
     app.sess.term.output(b"retained\r\n");
     app.dialog = Some(Dialog::Document(Document::Text {
         path: "/test".into(),
-        text: "unsaved".into(),
-        original: "old".into(),
+        editor: editor::Editor::new("unsaved".into()),
         discard: false,
     }));
     app.request(Request::Data(b"during-lock".to_vec()));
@@ -282,7 +294,7 @@ async fn ssh_sftp_and_assistant() -> Result<()> {
     app.vault = Vault::load(&app.store, Some("example"))?;
     assert!(app.sess.ready && app.sess.term.context(1000).contains("retained"));
     assert!(
-        matches!(app.dialog,Some(Dialog::Document(Document::Text{ref text,..})) if text=="unsaved")
+        matches!(app.dialog,Some(Dialog::Document(Document::Text{ref editor,..})) if editor.contents()=="unsaved")
     );
     Ok(())
 }
@@ -334,7 +346,7 @@ fn settings_and_lock_render() -> Result<()> {
     for (page, expected) in [
         (Page::Display, "实时预览"),
         (Page::Model, "模型名称"),
-        (Page::Access, "完全访问"),
+        (Page::Access, "完全控制"),
         (Page::Security, "自动锁定"),
     ] {
         app.settings(page);
@@ -631,8 +643,11 @@ fn editor_protects_unsaved_changes_at_minimum_size() -> Result<()> {
     let path = "/home/dev/config.toml";
     app.dialog = Some(Dialog::Document(Document::Text {
         path: path.into(),
-        text: format!("{}\n{}", "abc".repeat(500), "第二行\n".repeat(200)),
-        original: "old".into(),
+        editor: {
+            let mut e = editor::Editor::new("old".into());
+            *e.page() = format!("{}\n{}", "abc".repeat(500), "第二行\n".repeat(200));
+            e
+        },
         discard: false,
     }));
     let copy = click_modal(&ctx, &mut app, "复制路径");

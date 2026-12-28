@@ -102,7 +102,7 @@ impl App {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    icons::mark(ui, "terminal", 21., ACCENT);
+                    icons::logo(ui, 27.);
                     ui.label(RichText::new("AgentShell").size(17.).strong());
                     ui.add_space(10.);
                     ui.separator();
@@ -488,6 +488,39 @@ impl App {
             self.job(j);
         }
     }
+    fn execution_menu(&mut self, ui: &mut Ui) {
+        use ai::Access;
+        let vault = self.vault.as_mut().unwrap();
+        let current = vault.config.model.access;
+        let mut choice = current;
+        ui.add_enabled_ui(!self.sess.term.busy, |ui| {
+            let caption = RichText::new(format!("AI  ·  {}", current.label()))
+                .color(if current == Access::Full { WARN } else { INK });
+            ComboBox::from_id_salt("command-permission")
+                .width(122.)
+                .selected_text(caption)
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(132.);
+                    for option in Access::OPTIONS {
+                        ui.selectable_value(&mut choice, option, option.label())
+                            .on_hover_text(option.description());
+                    }
+                })
+                .response
+                .on_hover_text(format!(
+                    "模型命令权限 · 适用于所有主机\n{}",
+                    current.description()
+                ));
+        });
+        if choice != current {
+            let mut cfg = vault.config.clone();
+            cfg.model.access = choice;
+            if let Err(e) = vault.save(cfg, None) {
+                self.notice = format!("保存命令权限失败 · {e}");
+            }
+            self.sess.term.focus = true;
+        }
+    }
     fn shell(&mut self, ui: &mut Ui) {
         if self.sess.host.is_none() {
             self.start_page(ui);
@@ -513,30 +546,9 @@ impl App {
                         disconnect = true;
                     }
                     if tool(ui, "trash", "清屏并清除终端上下文") {
-                        self.sess.preview = None;
                         self.sess.term.clear()
                     }
-                    ui.menu_button(
-                        match self.sess.term.mode {
-                            Mode::Auto => "自动  \u{e70d}",
-                            Mode::Direct => "直通  \u{e70d}",
-                            Mode::Inline => "内联  \u{e70d}",
-                        },
-                        |ui| {
-                            for (m, name) in [
-                                (Mode::Auto, "自动识别提示符"),
-                                (Mode::Inline, "内联命令与 AI"),
-                                (Mode::Direct, "直通远端按键"),
-                            ] {
-                                if ui
-                                    .selectable_value(&mut self.sess.term.mode, m, name)
-                                    .clicked()
-                                {
-                                    ui.close()
-                                }
-                            }
-                        },
-                    );
+                    self.execution_menu(ui);
                     if self.sess.term.awaiting() {
                         ui.colored_label(MUTED, "等待确认");
                     } else if self.sess.term.busy {
@@ -545,22 +557,6 @@ impl App {
                             self.sess.term.stop();
                         }
                         ui.spinner();
-                    } else if self.sess.term.direct() && self.sess.ready {
-                        ui.weak("直通");
-                    } else if ui.available_width() > 115. {
-                        let m = &self.vault.as_ref().unwrap().config.model;
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(format!("AI   ·   {}", m.access.label()))
-                                        .color(MUTED),
-                                )
-                                .frame_when_inactive(false),
-                            )
-                            .clicked()
-                        {
-                            self.settings(Page::Access);
-                        }
                     }
                 });
             }
@@ -577,20 +573,12 @@ impl App {
             let active = self.dialog.is_none()
                 && !Popup::is_any_open(ui.ctx())
                 && (right || (!self.sess.editing_path && !self.search_active));
-            if right && active && self.sess.preview.is_none() {
+            if right && active {
                 ui.memory_mut(|m| m.stop_text_input());
                 self.sess.term.focus = true;
             }
             if let Some(c) = &self.sess.conn
-                && let Some(act) = self.sess.term.show_inline(
-                    ui,
-                    &c.send,
-                    active,
-                    self.sess
-                        .preview
-                        .as_mut()
-                        .map(|p| (p, &self.vault.as_ref().unwrap().config.model)),
-                )
+                && let Some(act) = self.sess.term.show(ui, &c.send, active)
             {
                 self.action(act);
             }
@@ -662,7 +650,7 @@ impl App {
             if t.line.as_bytes().get(t.mention) == Some(&b'@') {
                 t.line
                     .replace_range(t.mention..t.mention + 1, &format!("@{p} "));
-                t.after_pick = Some(t.line[..t.mention].chars().count() + p.chars().count() + 2);
+                t.cursor_target = Some(t.line[..t.mention].chars().count() + p.chars().count() + 2);
             } else {
                 t.picking = false;
                 return;

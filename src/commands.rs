@@ -1,0 +1,109 @@
+use crate::{ACCENT, INK, ai};
+use eframe::egui::{Color32, FontId, TextFormat, text::LayoutJob};
+use std::{collections::HashSet, sync::LazyLock};
+
+const VALID: Color32 = Color32::from_rgb(111, 232, 176);
+const FLAG: Color32 = Color32::from_rgb(119, 189, 255);
+const OP: Color32 = Color32::from_rgb(243, 191, 115);
+const BUILTINS: &str = "cd pwd alias bg break command continue echo eval exec exit export false fg getopts hash jobs kill printf read readonly return set shift test times trap true type ulimit umask unalias unset wait";
+
+// Fixed request once per connection. No keystrokes are sent to query command names.
+pub const LIST: &str = r#"if command -v compgen >/dev/null 2>&1; then
+  compgen -c
+else
+  sh -c 'IFS=:; for d in $PATH; do for f in "$d"/*; do if [ -f "$f" ] && [ -x "$f" ]; then printf "%s\n" "${f##*/}"; fi; done; done'
+fi"#;
+
+#[derive(Default)]
+pub struct Commands(Option<HashSet<String>>);
+impl Commands {
+    pub fn parse(data: &[u8]) -> Self {
+        let names: HashSet<_> = String::from_utf8_lossy(data)
+            .lines()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 255
+                    && !s.contains(char::is_whitespace)
+                    && !s.contains(char::is_control)
+            })
+            .map(str::to_owned)
+            .collect();
+        Self((!names.is_empty()).then_some(names))
+    }
+    fn known(&self, word: &str) -> bool {
+        BUILTINS.split_whitespace().any(|v| v == word)
+            || self.0.as_ref().map_or_else(
+                || ai::COMMON.split_whitespace().any(|v| v == word),
+                |set| set.contains(word),
+            )
+    }
+    pub fn spans<'a>(&self, line: &'a str, mut draw: impl FnMut(&'a str, Color32)) {
+        static TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r#"\s+|[|&;()]+|(?:[^\\\s|&;()'"]|\\.|'[^']*'?|"(?:[^"\\]|\\.)*"?)+|."#,
+            )
+            .unwrap()
+        });
+        let question = ai::route(line) == ai::Route::Ask;
+        let mut command = true;
+        for token in TOKENS.find_iter(line) {
+            let word = token.as_str();
+            let color = if word.trim().is_empty() {
+                INK
+            } else if question {
+                if word.starts_with('@') { FLAG } else { ACCENT }
+            } else if word.starts_with(['|', '&', ';', '(', ')']) {
+                command = true;
+                OP
+            } else if word.starts_with(['-', '@']) {
+                FLAG
+            } else if command && !word.contains('=') {
+                command = matches!(word, "sudo" | "env" | "command" | "exec" | "time" | "nohup");
+                if self.known(word) { VALID } else { INK }
+            } else {
+                INK
+            };
+            draw(word, color);
+        }
+    }
+    pub fn job(&self, s: &str, size: f32) -> LayoutJob {
+        let mut job = LayoutJob::default();
+        self.spans(s, |w, c| {
+            job.append(w, 0., TextFormat::simple(FontId::monospace(size), c))
+        });
+        job
+    }
+}
+
+pub fn prompt_end(line: &str) -> Option<usize> {
+    for (i, c) in line.char_indices() {
+        if "$#%>❯➜λ➤›".contains(c) && line[i + c.len_utf8()..].starts_with(' ') {
+            let prefix = &line[..i];
+            if i == 0 || prefix.contains('@') || (c != '%' && !prefix.contains(char::is_whitespace))
+            {
+                return Some(i + c.len_utf8() + 1);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn real_commands_and_flags() {
+    let commands = Commands::parse(b"ls\nsudo\nremote-only\ngrep\n");
+    let input = "sudo ls -la |remote-only 'a; ls'&&grep foo; not-a-command";
+    let mut output = Vec::new();
+    commands.spans(input, |s, c| output.push((s, c)));
+    assert_eq!(output.iter().map(|(s, _)| *s).collect::<String>(), input);
+    assert_eq!(
+        output
+            .iter()
+            .filter_map(|(s, c)| (*c == VALID).then_some(*s))
+            .collect::<Vec<_>>(),
+        ["sudo", "ls", "remote-only", "grep"]
+    );
+    assert!(output.contains(&("-la", FLAG)) && output.contains(&("not-a-command", INK)));
+    let line = "dev@node:~/项目$ ls";
+    assert_eq!(&line[prompt_end(line).unwrap()..], "ls");
+    assert!(prompt_end("Use% Mounted").is_none());
+}

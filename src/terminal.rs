@@ -126,30 +126,21 @@ pub struct Terminal {
     offer: Option<(bool, ResultTx)>,
     pub size: f32,
     pub mention: usize,
-    pub after_pick: Option<usize>,
+    pub cursor_target: Option<usize>,
     pub line: String,
     pub refs: Vec<String>,
     pub anchor: Pos2,
+    pub commands: crate::commands::Commands,
     history: Vec<String>,
+    draft: (String, Vec<String>),
     index: usize,
-    pub mode: Mode,
-    pub raw: bool,
     pending: bool,
     pub focus: bool,
     pub picking: bool,
     composing: bool,
     pub busy: bool,
 }
-#[derive(Default, Clone, Copy, PartialEq)]
-pub enum Mode {
-    #[default]
-    Auto,
-    Inline,
-    Direct,
-}
 pub enum Action {
-    Send,
-    Cancel,
     Submit(Route),
     Pick,
 }
@@ -234,35 +225,6 @@ fn raw_bytes(event: &Event, bracketed: bool) -> Option<Vec<u8>> {
         _ => None,
     }
 }
-fn layout(ui: &Ui, t: &dyn TextBuffer, _: f32) -> std::sync::Arc<Galley> {
-    let mut job = text::LayoutJob::default();
-    let mut first = true;
-    let line = t.as_str();
-    for w in line.split_inclusive(char::is_whitespace) {
-        let c = if w.starts_with('@') {
-            BLUE
-        } else if first && !w.trim().is_empty() {
-            if ai::route(line) == Route::Ask {
-                ACCENT
-            } else {
-                GOLD
-            }
-        } else if w.starts_with('-') {
-            BLUE
-        } else {
-            INK
-        };
-        job.append(
-            w,
-            0.,
-            TextFormat::simple(TextStyle::Monospace.resolve(ui.style()), c),
-        );
-        if !w.trim().is_empty() {
-            first = matches!(w.trim(), "|" | "&&" | ";" | "sudo")
-        }
-    }
-    ui.fonts_mut(|f| f.layout_job(job))
-}
 impl Default for Terminal {
     fn default() -> Self {
         Self {
@@ -275,15 +237,15 @@ impl Default for Terminal {
             running: None,
             offer: None,
             mention: 0,
-            after_pick: None,
+            cursor_target: None,
             vt: Parser::new(30, 90, 1500),
             line: String::new(),
             refs: vec![],
             anchor: Pos2::ZERO,
+            commands: Default::default(),
             history: vec![],
+            draft: Default::default(),
             index: 0,
-            mode: Mode::Auto,
-            raw: true,
             pending: true,
             focus: true,
             picking: false,
@@ -315,7 +277,7 @@ impl Terminal {
                 .map_or(run.prompt.as_str(), |v| v.0);
             run.done = run.seen_line
                 && !s.alternate_screen()
-                && (!self.pending || self.mode == Mode::Inline)
+                && !self.pending
                 && (row.trim_end() == run.prompt.trim_end()
                     || (prefix.contains('@')
                         && row.starts_with(prefix)
@@ -326,10 +288,7 @@ impl Terminal {
         self.offer.as_ref().is_some_and(|p| !p.0)
     }
     pub fn direct(&self) -> bool {
-        self.running.is_some()
-            || self.vt.screen().alternate_screen()
-            || self.mode == Mode::Direct
-            || (self.mode == Mode::Auto && self.pending)
+        self.running.is_some() || self.vt.screen().alternate_screen() || self.pending
     }
     pub fn dimensions(&self) -> (u16, u16) {
         self.vt.screen().size()
@@ -412,7 +371,7 @@ impl Terminal {
         self.dirty = true;
     }
     fn freeze(&mut self, question: &str) {
-        if self.vt.screen().alternate_screen() || (self.pending && self.mode != Mode::Inline) {
+        if self.vt.screen().alternate_screen() || self.pending {
             return;
         }
         let last = self.prompt_line();
@@ -467,11 +426,7 @@ impl Terminal {
     }
     pub fn decide(&mut self, tx: &Sender, execute: bool) {
         let prompt = self.prompt_line();
-        if execute
-            && (self.direct()
-                || (self.pending && self.mode != Mode::Inline)
-                || !self.line.is_empty())
-        {
+        if execute && (self.direct() || !self.line.is_empty()) {
             return;
         }
         let Some((_, reply)) = self.offer.take() else {
@@ -536,6 +491,28 @@ impl Terminal {
         self.picking = false;
         self.focus = true;
         self.index = self.history.len();
+        self.cursor_target = None;
+        self.draft = Default::default();
+    }
+    fn recall(&mut self, index: usize) {
+        if index == self.index {
+            return;
+        }
+        if self.index == self.history.len() {
+            self.draft = (
+                std::mem::take(&mut self.line),
+                std::mem::take(&mut self.refs),
+            );
+        }
+        self.paths.reset();
+        self.index = index;
+        if let Some(line) = self.history.get(index) {
+            self.line.clone_from(line);
+            self.refs.clear();
+        } else {
+            (self.line, self.refs) = std::mem::take(&mut self.draft);
+        }
+        self.cursor_target = Some(self.line.chars().count());
     }
     pub fn execute(&mut self, tx: &Sender) {
         if !self.line.trim().is_empty() {
@@ -549,16 +526,6 @@ impl Terminal {
         self.reset_line();
     }
     pub fn show(&mut self, ui: &mut Ui, tx: &Sender, active: bool) -> Option<Action> {
-        self.show_inline(ui, tx, active, None)
-    }
-    pub fn show_inline(
-        &mut self,
-        ui: &mut Ui,
-        tx: &Sender,
-        active: bool,
-        preview: Option<(&mut String, &crate::Model)>,
-    ) -> Option<Action> {
-        let active_line = active && preview.is_none();
         let rect = ui.available_rect_before_wrap();
         let font = FontId::monospace(self.size);
         let (cell, line) = ui.fonts_mut(|f| {
@@ -579,11 +546,8 @@ impl Terminal {
         }
         self.tick();
         self.backfill();
-        let paste = preview.is_none()
-            && self
-                .selection
-                .handle(ui, rect, active_line, self.vt.screen());
-        if active_line
+        let paste = self.selection.handle(ui, rect, active, self.vt.screen());
+        if active
             && (paste
                 || ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::V)))
             && (!self.busy || self.running.is_some())
@@ -594,10 +558,7 @@ impl Terminal {
         if self.vt.screen().alternate_screen() {
             return self.grid(ui, tx, active, cell, line, rect);
         }
-        let ready = active_line
-            && !self.direct()
-            && (!self.pending || self.mode == Mode::Inline)
-            && self.line.is_empty();
+        let ready = active && !self.direct() && self.line.is_empty();
         let auto = self.offer.as_ref().is_some_and(|p| p.0);
         let mut decision = None;
         let mut action = None;
@@ -611,7 +572,7 @@ impl Terminal {
                 let mut parts = self.parts.iter().peekable();
                 while let Some(part) = parts.next() {
                     match part {
-                        Part::Shell(text) => markdown::shell(ui, text, self.size),
+                        Part::Shell(text) => markdown::shell(ui, text, self.size, &self.commands),
                         Part::Reply(body) => {
                             let cmd = if let Some(Part::Command(s, state)) = parts.peek() {
                                 let pair = Some((s.as_str(), *state));
@@ -621,7 +582,7 @@ impl Terminal {
                                 None
                             };
                             if let Some(choice) =
-                                markdown::assistant(ui, body, cmd, self.size, ready)
+                                markdown::assistant(ui, body, cmd, self.size, ready, &self.commands)
                             {
                                 decision = Some(choice)
                             }
@@ -630,7 +591,7 @@ impl Terminal {
                     }
                 }
                 if !self.back.is_empty() {
-                    markdown::shell(ui, &self.back, self.size);
+                    markdown::shell(ui, &self.back, self.size, &self.commands);
                 }
                 let s = self.vt.screen();
                 let visible =
@@ -639,15 +600,7 @@ impl Terminal {
                     ui.available_rect_before_wrap().min,
                     vec2(ui.available_width(), visible as f32 * line),
                 );
-                action = self.grid(ui, tx, active_line, cell, line, live);
-                if let Some((prompt, model)) = preview {
-                    ui.add_space(5.);
-                    action = ui
-                        .add_enabled_ui(active, |ui| {
-                            review_prompt(ui, prompt, model, rect.height(), self.size)
-                        })
-                        .inner;
-                }
+                action = self.grid(ui, tx, active, cell, line, live);
             });
         if let Some(value) = decision.or((auto && ready).then_some(true)) {
             self.decide(tx, value);
@@ -678,36 +631,22 @@ impl Terminal {
         if active && response.clicked() {
             self.focus = true
         }
-        self.raw = self.direct();
+        let raw = self.direct();
         let s = self.vt.screen();
         let pen = ui.painter_at(rect);
         let point = |r: u16, c: u16| rect.min + vec2(c as f32 * cell_width, r as f32 * line_height);
         let (r, c) = s.cursor_position();
         for (y, row) in s.rows(0, cols).enumerate() {
-            let range = row
-                .find(
-                    ["$ ", "# ", "% ", "> ", "❯ "]
-                        .iter()
-                        .find(|p| {
-                            row.starts_with(**p)
-                                || row.split_once(**p).is_some_and(|(s, _)| {
-                                    s.contains('@')
-                                        || !s.contains(char::is_whitespace) && **p != "% "
-                                })
-                        })
-                        .copied()
-                        .unwrap_or("\0"),
-                )
-                .map(|i| {
-                    let start = row[..i].chars().count() + 2;
-                    let end = start
-                        + row
-                            .chars()
-                            .skip(start)
-                            .take_while(|c| !c.is_whitespace())
-                            .count();
-                    start..end
+            let mut colors = Vec::new();
+            if !s.alternate_screen()
+                && let Some(end) = crate::commands::prompt_end(&row)
+            {
+                colors.resize(row[..end].chars().count(), ACCENT);
+                self.commands.spans(&row[end..], |w, color| {
+                    colors.extend(std::iter::repeat_n(color, w.chars().count()))
                 });
+            }
+            let mut chars = colors.into_iter();
             for x in 0..cols {
                 let Some(cell) = s.cell(y as u16, x) else {
                     continue;
@@ -717,14 +656,12 @@ impl Terminal {
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg)
                 }
-                if cell.fgcolor() == Color::Default
-                    && let Some(ref cmd) = range
+                if !cell.is_wide_continuation()
+                    && let Some(color) = chars.next()
+                    && cell.fgcolor() == Color::Default
+                    && !cell.inverse()
                 {
-                    if cmd.contains(&(x as usize)) {
-                        fg = GOLD
-                    } else if (x as usize) < cmd.start && row.contains('@') {
-                        fg = ACCENT
-                    }
+                    fg = color;
                 }
                 let pos = point(y as u16, x);
                 if self
@@ -756,7 +693,7 @@ impl Terminal {
             return None;
         }
         let pos = point(r, c.min(cols - 1));
-        if self.raw || self.busy {
+        if raw || self.busy {
             self.paths.reset();
             if !s.hide_cursor() {
                 pen.rect_filled(
@@ -791,7 +728,7 @@ impl Terminal {
                 && !self.picking
                 && let Some(pick) = self.paths.keys(ui.ctx())
             {
-                self.after_pick = Some(pick.apply(&mut self.line));
+                self.cursor_target = Some(pick.apply(&mut self.line));
                 self.focus = true;
             }
             let mut interrupt = false;
@@ -807,14 +744,10 @@ impl Terminal {
                 }
                 if !self.composing && !self.picking {
                     if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
-                        self.paths.reset();
-                        self.index = self.index.saturating_sub(1);
-                        self.line = self.history.get(self.index).cloned().unwrap_or_default();
+                        self.recall(self.index.saturating_sub(1));
                     }
                     if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
-                        self.paths.reset();
-                        self.index = (self.index + 1).min(self.history.len());
-                        self.line = self.history.get(self.index).cloned().unwrap_or_default();
+                        self.recall((self.index + 1).min(self.history.len()));
                     }
                     if i.consume_key(Modifiers::NONE, Key::Tab) {
                         let _ = tx.send(Request::Data(format!("{}\t", self.line).into_bytes()));
@@ -853,14 +786,17 @@ impl Terminal {
             child.disable()
         }
         let before = self.line.matches('@').count();
-        if let Some(index) = self.after_pick.take()
-            && let Some(mut state) = TextEdit::load_state(ui.ctx(), id)
-        {
+        if let Some(index) = self.cursor_target.take() {
+            let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
             state
                 .cursor
                 .set_char_range(Some(text::CCursorRange::one(text::CCursor::new(index))));
             state.store(ui.ctx(), id);
         }
+        let mut layout = |ui: &Ui, t: &dyn TextBuffer, _: f32| {
+            let job = self.commands.job(t.as_str(), self.size);
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
         let out = TextEdit::singleline(&mut self.line)
             .id(id)
             .font(FontId::monospace(self.size))
@@ -923,7 +859,7 @@ impl Terminal {
                 self.paths.reset();
             }
             if let Some(pick) = self.paths.popup(ui.ctx(), self.anchor) {
-                self.after_pick = Some(pick.apply(&mut self.line));
+                self.cursor_target = Some(pick.apply(&mut self.line));
                 self.focus = true;
             }
         } else {
@@ -944,72 +880,6 @@ impl Terminal {
     }
 }
 
-fn review_prompt(
-    ui: &mut Ui,
-    prompt: &mut String,
-    model: &crate::Model,
-    height: f32,
-    size: f32,
-) -> Option<Action> {
-    use crate::{BORDER, MUTED, PANEL, PasteTarget, WARN, icons};
-    let mut action = None;
-    Frame::new()
-        .fill(PANEL)
-        .corner_radius(6.)
-        .inner_margin(12)
-        .stroke(Stroke::new(1., BORDER))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.;
-            ui.horizontal(|ui| {
-                icons::mark(ui, "braces", 16., ACCENT);
-                ui.add(
-                    Label::new(
-                        RichText::new(format!(
-                            "{}   ·   {}   ·   {}",
-                            model.name,
-                            model.access.label(),
-                            model.url
-                        ))
-                        .size(13.)
-                        .color(MUTED),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(&model.url);
-            });
-            if model.access == ai::Access::Full {
-                ui.colored_label(WARN, "完全访问已开启，模型可直接执行命令。");
-            }
-            ui.horizontal_wrapped(|ui| {
-                if icons::button(ui, "play", "发送给模型", ACCENT, BG) {
-                    action = Some(Action::Send);
-                }
-                if ui.button("取消").clicked() {
-                    action = Some(Action::Cancel);
-                }
-                ui.weak("将附带近期输出及所选附件");
-            });
-            ui.collapsing("查看或修改发送内容", |ui| {
-                ui.weak("请检查敏感信息。执行结果会继续发给此模型。");
-                ScrollArea::vertical()
-                    .id_salt("review")
-                    .max_height((height * 0.32).max(100.))
-                    .show(ui, |ui| {
-                        ui.add(
-                            TextEdit::multiline(prompt)
-                                .font(FontId::monospace(size - 1.))
-                                .desired_width(f32::INFINITY),
-                        )
-                        .paste_on_right_click();
-                    });
-            });
-        });
-    if ui.is_enabled() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        action = Some(Action::Cancel);
-    }
-    action
-}
 #[test]
 fn transcript() {
     let mut t = Terminal::default();
@@ -1221,15 +1091,13 @@ fn safe_paste_in_raw_mode() {
 }
 
 #[test]
-fn inline_review_and_single_click_execution() {
+fn inline_single_click_execution() {
     let ctx = Context::default();
     crate::theme(&ctx);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut term = Terminal::default();
     term.output(b"dev@host:~$ ");
-    let mut prompt = "recent output".to_string();
-    let model = crate::Model::default();
-    let mut draw = |term: &mut Terminal, events, review: bool, button: &str| {
+    let draw = |term: &mut Terminal, events, button: &str| {
         let mut action = None;
         let mut out = ctx.run_ui(
             RawInput {
@@ -1238,7 +1106,7 @@ fn inline_review_and_single_click_execution() {
                 ..Default::default()
             },
             |ui| {
-                action = term.show_inline(ui, &tx, true, review.then_some((&mut prompt, &model)));
+                action = term.show(ui, &tx, true);
             },
         );
         out.textures_delta.clear();
@@ -1248,9 +1116,9 @@ fn inline_review_and_single_click_execution() {
         });
         (action, point)
     };
-    let mut click = |term: &mut Terminal, review: bool, button: &str| {
-        draw(term, vec![], review, button);
-        let pos = draw(term, vec![], review, button).1.expect("inline button");
+    let click = |term: &mut Terminal, button: &str| {
+        draw(term, vec![], button);
+        let pos = draw(term, vec![], button).1.expect("inline button");
         let mouse = |pressed| {
             vec![
                 Event::PointerMoved(pos),
@@ -1262,15 +1130,9 @@ fn inline_review_and_single_click_execution() {
                 },
             ]
         };
-        draw(term, mouse(true), review, button);
-        draw(term, mouse(false), review, button).0
+        draw(term, mouse(true), button);
+        draw(term, mouse(false), button).0
     };
-    assert!(matches!(
-        click(&mut term, true, "发送给模型"),
-        Some(Action::Send)
-    ));
-    assert!(matches!(rx.try_recv(), Ok(Request::Resize(..))));
-    assert!(rx.try_recv().is_err());
     let (reply, _result) = tokio::sync::oneshot::channel();
     term.busy = true;
     term.propose(
@@ -1282,7 +1144,53 @@ fn inline_review_and_single_click_execution() {
         false,
         reply,
     );
-    assert!(click(&mut term, false, "立即执行").is_none());
+    assert!(click(&mut term, "立即执行").is_none());
+    assert!(matches!(rx.try_recv(), Ok(Request::Resize(..))));
     assert!(matches!(rx.try_recv(),Ok(Request::Data(data)) if data==b"pwd\r"));
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn history_places_caret_after_unicode_and_restores_unsent_line() {
+    let ctx = Context::default();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut t = Terminal::default();
+    t.output(b"dev@host:~$ ");
+    t.history = vec!["ls -al".into(), "echo 中文".into()];
+    t.reset_line();
+    let frame = |t: &mut Terminal, events| {
+        let mut output = ctx.run_ui(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 600.))),
+                ..Default::default()
+            },
+            |ui| {
+                t.show(ui, &tx, true);
+            },
+        );
+        output.textures_delta.clear();
+    };
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    frame(&mut t, vec![]);
+    frame(&mut t, vec![Event::Text("draft".into())]);
+    frame(&mut t, vec![key(Key::Home)]);
+    frame(&mut t, vec![key(Key::ArrowUp)]);
+    frame(&mut t, vec![Event::Text("!".into())]);
+    assert_eq!(t.line, "echo 中文!");
+    frame(&mut t, vec![key(Key::ArrowUp)]);
+    assert_eq!(t.line, "ls -al");
+    frame(&mut t, vec![key(Key::Home)]);
+    frame(&mut t, vec![key(Key::ArrowDown)]);
+    frame(&mut t, vec![Event::Text("2".into())]);
+    assert_eq!(t.line, "echo 中文2");
+    frame(&mut t, vec![key(Key::ArrowDown)]);
+    frame(&mut t, vec![Event::Text("3".into())]);
+    assert_eq!(t.line, "draft3");
 }

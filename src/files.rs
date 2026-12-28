@@ -1,3 +1,4 @@
+use crate::editor::{Editor, TEXT_LIMIT};
 use aes_gcm::aead::{OsRng, rand_core::RngCore};
 use anyhow::{Context, Result, bail, ensure};
 use russh_sftp::protocol::FileAttributes;
@@ -24,8 +25,7 @@ pub struct Listing {
 pub enum Document {
     Text {
         path: String,
-        text: String,
-        original: String,
+        editor: Editor,
         discard: bool,
     },
     Archive {
@@ -37,23 +37,16 @@ pub enum Document {
 pub enum Job {
     List(String, bool),
     Open(String),
-    Save(String, String, String),
+    Save(String, std::sync::Arc<String>, String),
     Upload(String, Vec<PathBuf>),
     Download(String, PathBuf),
     Mkdir(String),
-    Context {
-        model: crate::Model,
-        question: String,
-        history: String,
-        paths: Vec<String>,
-    },
 }
 pub enum Change {
     Listed(Listing, bool),
     Opened(Document),
     Done(String),
     Saved,
-    Prepared(String),
 }
 pub fn join(dir: &str, name: &str) -> String {
     format!("{}/{}", dir.trim_end_matches('/'), name)
@@ -205,7 +198,9 @@ async fn upload(s: &Sftp, dir: &str, root: PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn context(s: &Sftp, mut prompt: String, paths: Vec<String>) -> Result<String> {
+pub async fn attachments(s: Option<&Sftp>, paths: Vec<String>) -> Result<String> {
+    let s = s.context("此主机没有可用的 SFTP 服务")?;
+    let mut prompt = String::new();
     let mut queue: std::collections::VecDeque<_> = paths.into_iter().map(|p| (p, 0)).collect();
     let mut count = 0;
     while let Some((p, depth)) = queue.pop_front() {
@@ -240,35 +235,12 @@ async fn context(s: &Sftp, mut prompt: String, paths: Vec<String>) -> Result<Str
 }
 
 pub async fn run(s: Option<&Sftp>, job: Job) -> Result<Change> {
-    if let Job::Context {
-        model,
-        question,
-        history,
-        paths,
-    } = job
-    {
-        let attachments = if paths.is_empty() {
-            String::new()
-        } else {
-            context(
-                s.context("此主机没有可用的 SFTP 服务")?,
-                String::new(),
-                paths,
-            )
-            .await?
-        };
-        let preview = tokio::task::spawn_blocking(move || {
-            crate::ai::Budget::new(&model)?.prepare(&question, &history, &attachments)
-        })
-        .await??;
-        return Ok(Change::Prepared(preview));
-    }
     let s = s.context("此主机没有可用的 SFTP 服务")?;
     match job {
         Job::List(p, pick) => Ok(Change::Listed(list(s, &p).await?, pick)),
         Job::Open(p) => {
             let zip = archive(&p);
-            let data = read(s, &p, if zip { 32 << 20 } else { 2 << 20 }).await?;
+            let data = read(s, &p, if zip { 32 << 20 } else { TEXT_LIMIT }).await?;
             let doc = if zip {
                 tokio::task::spawn_blocking(move || -> Result<Document> {
                     let (entries, truncated) = preview(&p, data)?;
@@ -280,11 +252,11 @@ pub async fn run(s: Option<&Sftp>, job: Job) -> Result<Change> {
                 })
                 .await??
             } else {
-                let text = text(data)?;
+                let editor =
+                    tokio::task::spawn_blocking(move || text(data).map(Editor::new)).await??;
                 Document::Text {
                     path: p,
-                    original: text.clone(),
-                    text,
+                    editor,
                     discard: false,
                 }
             };
@@ -292,10 +264,15 @@ pub async fn run(s: Option<&Sftp>, job: Job) -> Result<Change> {
         }
         Job::Save(p, old, t) => {
             ensure!(
-                read(s, &p, 2 << 20).await? == old.as_bytes(),
+                t.len() as u64 <= TEXT_LIMIT,
+                "文本超过 {}，请缩减后再保存",
+                size(TEXT_LIMIT)
+            );
+            ensure!(
+                read(s, &p, TEXT_LIMIT).await? == old.as_bytes(),
                 "远端文件已变化，请重新打开"
             );
-            ensure!(t.len() <= 2 << 20, "文本超过 2 MB");
+
             let old_attr = s.symlink_metadata(p.as_str()).await?;
             let temp = join(
                 &parent(&p),
@@ -326,7 +303,7 @@ pub async fn run(s: Option<&Sftp>, job: Job) -> Result<Change> {
                 };
                 s.set_metadata(temp.as_str(), opts).await?;
                 ensure!(
-                    read(s, &p, 2 << 20).await? == old.as_bytes(),
+                    read(s, &p, TEXT_LIMIT).await? == old.as_bytes(),
                     "远端文件已变化，请重新打开"
                 );
                 ensure!(
@@ -380,7 +357,6 @@ pub async fn run(s: Option<&Sftp>, job: Job) -> Result<Change> {
             s.create_dir(p).await?;
             Ok(Change::Done("已创建文件夹".into()))
         }
-        Job::Context { .. } => unreachable!(),
     }
 }
 

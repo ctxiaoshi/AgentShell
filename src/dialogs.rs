@@ -72,12 +72,8 @@ impl App {
             .show(ui, |ui| {
                 ui.add_space(ui.available_height() * 0.3);
                 ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(">_   AgentShell")
-                            .size(26.)
-                            .strong()
-                            .color(ACCENT),
-                    );
+                    icons::logo(ui, 48.);
+                    ui.label(RichText::new("AgentShell").size(26.).strong().color(ACCENT));
                     ui.label("已锁定，请输入主密码");
                     ui.add_space(8.);
                     let r = ui
@@ -431,12 +427,20 @@ fn archive_list(ui: &mut Ui, entries: &[files::Entry], height: f32) {
         });
 }
 
-fn edit_text(ui: &mut Ui, text: &mut String, height: f32, size: f32, busy: bool) -> String {
+fn edit_text(
+    ui: &mut Ui,
+    text: &mut String,
+    height: f32,
+    size: f32,
+    busy: bool,
+    first_line: usize,
+) -> String {
     let mut status = String::new();
     let font = FontId::monospace(size);
     let lines = text.bytes().filter(|c| *c == b'\n').count() + 1;
-    let gutter =
-        ui.fonts_mut(|f| f.glyph_width(&font, '0')) * lines.to_string().len().max(3) as f32 + 11.;
+    let gutter = ui.fonts_mut(|f| f.glyph_width(&font, '0'))
+        * (first_line + lines - 1).to_string().len().max(3) as f32
+        + 11.;
     let width = ui.available_width() - gutter - 22.;
     ScrollArea::both()
         .auto_shrink([false, false])
@@ -463,9 +467,17 @@ fn edit_text(ui: &mut Ui, text: &mut String, height: f32, size: f32, busy: bool)
                     .cursor_range
                     .map(|r| out.galley.layout_from_cursor(r.primary));
                 if let Some(c) = cursor {
-                    status = format!("第 {} 行，第 {} 列", c.row + 1, usize::from(c.column) + 1);
+                    status = format!(
+                        "第 {} 行，第 {} 列",
+                        c.row + first_line,
+                        usize::from(c.column) + 1
+                    );
                 } else {
-                    status = format!("{lines} 行");
+                    status = if first_line == 1 {
+                        format!("{lines} 行")
+                    } else {
+                        format!("从第 {first_line} 行起")
+                    };
                 }
                 let clip = ui.clip_rect();
                 let pen = ui.painter();
@@ -486,7 +498,7 @@ fn edit_text(ui: &mut Ui, text: &mut String, height: f32, size: f32, busy: bool)
                     pen.text(
                         pos2(area.right() - 10., y),
                         Align2::RIGHT_TOP,
-                        (index + 1).to_string(),
+                        (index + first_line).to_string(),
                         font.clone(),
                         color,
                     );
@@ -528,18 +540,62 @@ impl App {
                 }
                 Document::Text {
                     path,
-                    text,
-                    original,
+                    editor,
                     discard,
                 } => {
                     close |= document_header(ui, path, false);
                     let busy = self.sess.working;
-                    let status = inset()
-                        .show(ui, |ui| {
-                            edit_text(ui, text, height, self.sess.term.size, busy)
-                        })
+                    let mut area_height = height;
+                    let total = editor.count();
+                    if total > 1 {
+                        area_height -= 38.;
+                        ui.horizontal(|ui| {
+                            ui.weak(format!(
+                                "{}  ·  分页编辑",
+                                files::size(editor.original.len() as u64)
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(editor.current + 1 < total, Button::new("下一页"))
+                                    .clicked()
+                                {
+                                    editor.current += 1;
+                                }
+                                ui.label(format!("/ {total}"));
+                                let mut page = editor.current + 1;
+                                ui.add(DragValue::new(&mut page).range(1..=total).speed(0.15))
+                                    .on_hover_text("单击输入页码");
+                                editor.current = page - 1;
+                                if ui
+                                    .add_enabled(editor.current > 0, Button::new("上一页"))
+                                    .clicked()
+                                {
+                                    editor.current -= 1;
+                                }
+                            });
+                        });
+                    }
+                    let first = editor.first_line();
+                    let status = ui
+                        .push_id(
+                            (std::sync::Arc::as_ptr(&editor.original), editor.current),
+                            |ui| {
+                                inset()
+                                    .show(ui, |ui| {
+                                        edit_text(
+                                            ui,
+                                            editor.page(),
+                                            area_height,
+                                            self.sess.term.size,
+                                            busy,
+                                            first,
+                                        )
+                                    })
+                                    .inner
+                            },
+                        )
                         .inner;
-                    let dirty = text != original;
+                    let dirty = editor.update();
                     if !dirty {
                         *discard = false;
                     }
@@ -590,7 +646,11 @@ impl App {
                     if save && can_save && !close {
                         *discard = false;
                         self.notice.clear();
-                        self.job(Job::Save(path.clone(), original.clone(), text.clone()));
+                        self.job(Job::Save(
+                            path.clone(),
+                            editor.original.clone(),
+                            editor.contents(),
+                        ));
                     }
                 }
             }

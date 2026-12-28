@@ -9,6 +9,7 @@ pub enum Route {
     Shell,
     Ask,
 }
+pub const COMMON: &str = "cd pwd ls ll la dir cp mv rm cat head tail less more clear history alias export source unset exit logout jobs bg fg kill sudo su echo printf set read env test true false exec pushd popd which whoami vim vi nano ssh scp sftp rsync curl wget ping ip ss ps top htop free df du uname date uptime find xargs grep sed awk sort tr cut wc tee tar zip unzip chmod chown touch mkdir rmdir ln stat git docker kubectl cargo rustc npm pnpm node python python3 pip systemctl journalctl apt yum dnf brew make bash zsh sh help man type command watch tmux screen nvidia-smi";
 pub fn route(line: &str) -> Route {
     let s = line.trim();
     let first = s.split_whitespace().next().unwrap_or("");
@@ -22,9 +23,12 @@ pub fn route(line: &str) -> Route {
     {
         return Route::Ask;
     }
-    if s.starts_with('!')||first.contains(['/', '\\','=','.', '$']) || s.contains(['|','>','<',';','\x60','&']) ||
-        "cd pwd ls ll la dir cp mv rm cat head tail less more clear history alias export source unset exit logout jobs bg fg kill sudo su echo printf set read env test true false exec pushd popd which whoami vim vi nano ssh scp sftp rsync curl wget ping ip ss ps top htop free df du uname date uptime find xargs grep sed awk sort tr cut wc tee tar zip unzip chmod chown touch mkdir rmdir ln stat git docker kubectl cargo rustc npm pnpm node python python3 pip systemctl journalctl apt yum dnf brew make bash zsh sh help man type command watch tmux screen nvidia-smi".split_whitespace().any(|v|first==v){
-        return Route::Shell
+    if s.starts_with('!')
+        || first.contains(['/', '\\', '=', '.', '$'])
+        || s.contains(['|', '>', '<', ';', '\x60', '&'])
+        || COMMON.split_whitespace().any(|v| first == v)
+    {
+        return Route::Shell;
     }
     if first
         .chars()
@@ -205,7 +209,15 @@ impl Access {
         match self {
             Self::Manual => "手动",
             Self::Auto => "自动",
-            Self::Full => "完全访问",
+            Self::Full => "完全控制",
+        }
+    }
+    pub const OPTIONS: [Self; 3] = [Self::Manual, Self::Auto, Self::Full];
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Manual => "逐条查看命令，点击「立即执行」后才会运行。",
+            Self::Auto => "只读白名单内的命令自动运行，其余命令逐条确认。",
+            Self::Full => "可直接修改或删除文件，权限与当前 SSH 用户相同。",
         }
     }
     pub fn permits(self, cmd: &str) -> bool {

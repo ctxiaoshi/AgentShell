@@ -20,7 +20,7 @@ fn flush(ui: &mut Ui, job: &mut text::LayoutJob) {
     }
 }
 
-pub fn shell(ui: &mut Ui, s: &str, size: f32) {
+pub fn shell(ui: &mut Ui, s: &str, size: f32, commands: &crate::commands::Commands) {
     let mut job = text::LayoutJob::default();
     let style = |color| TextFormat {
         font_id: FontId::monospace(size),
@@ -32,28 +32,11 @@ pub fn shell(ui: &mut Ui, s: &str, size: f32) {
         if idx != 0 {
             job.append("\n", 0., style(INK))
         }
-        if let Some((pos, p)) = ["$ ", "# ", "❯ ", "% "].iter().find_map(|p| {
-            line.find(p)
-                .filter(|i| {
-                    *i == 0
-                        || line[..*i].contains('@')
-                        || (!line[..*i].contains(char::is_whitespace) && *p != "% ")
-                })
-                .map(|i| (i, *p))
-        }) {
-            let (lhs, rhs) = line.split_at(pos + p.len());
-            job.append(lhs, 0., style(ACCENT));
-            let n = rhs.find(' ').unwrap_or(rhs.len());
-            job.append(
-                &rhs[..n],
-                0.,
-                style(if crate::ai::route(rhs) == crate::ai::Route::Ask {
-                    INK
-                } else {
-                    Color32::from_rgb(235, 193, 130)
-                }),
-            );
-            job.append(&rhs[n..], 0., style(INK));
+        if let Some(end) = crate::commands::prompt_end(line) {
+            job.append(&line[..end], 0., style(ACCENT));
+            commands.spans(&line[end..], |word, color| {
+                job.append(word, 0., style(color))
+            });
         } else {
             job.append(line, 0., style(INK));
         }
@@ -65,7 +48,14 @@ pub fn reply_size(terminal_size: f32) -> f32 {
     terminal_size - 1.0
 }
 
-fn command(ui: &mut Ui, cmd: &str, status: &str, size: f32, enabled: bool) -> Option<bool> {
+fn command(
+    ui: &mut Ui,
+    cmd: &str,
+    status: &str,
+    size: f32,
+    enabled: bool,
+    commands: &crate::commands::Commands,
+) -> Option<bool> {
     let mut choice = None;
     Frame::new()
         .fill(crate::BG)
@@ -86,11 +76,7 @@ fn command(ui: &mut Ui, cmd: &str, status: &str, size: f32, enabled: bool) -> Op
                     }
                 });
             });
-            ui.add(
-                Label::new(RichText::new(cmd).monospace().size(size).color(INK))
-                    .wrap()
-                    .selectable(true),
-            );
+            ui.add(Label::new(commands.job(cmd, size)).wrap().selectable(true));
             if status.is_empty() {
                 ui.add_space(4.);
                 ui.horizontal(|ui| {
@@ -225,6 +211,7 @@ pub fn assistant(
     cmd: Option<(&str, &str)>,
     size: f32,
     enabled: bool,
+    commands: &crate::commands::Commands,
 ) -> Option<bool> {
     let size = reply_size(size);
     let mut result = None;
@@ -244,7 +231,7 @@ pub fn assistant(
             ui.label(RichText::new("助手").size(size.min(12.)).color(ACCENT));
             reply(ui, body, size);
             if let Some((cmd, status)) = cmd {
-                result = command(ui, cmd, status, size, enabled)
+                result = command(ui, cmd, status, size, enabled, commands)
             }
         });
     ui.add_space(4.);
@@ -274,7 +261,7 @@ fn markdown_never_outsizes_the_terminal() {
     let ctx = Context::default();
     for term in [10., 14., 28.] {
         let mut result=ctx.run_ui(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(950.,1250.))),..Default::default()},|ui|{
-            assistant(ui,"# Heading\n## Second\n### Third\nRegular **bold** \x60inline\x60\n\n- list\n\n\x60\x60\x60sh\nexample\n\x60\x60\x60",Some(("pwd","")),term,true);
+            assistant(ui,"# Heading\n## Second\n### Third\nRegular **bold** \x60inline\x60\n\n- list\n\n\x60\x60\x60sh\nexample\n\x60\x60\x60",Some(("pwd","")),term,true,&Default::default());
         });
         result.textures_delta.clear();
         let mut runs = vec![];

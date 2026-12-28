@@ -15,6 +15,7 @@ use tokio::{
 
 enum Work {
     File(Job),
+    Attachments(Vec<String>, oneshot::Sender<Result<String>>),
     Suggest(String, bool),
 }
 pub enum Request {
@@ -23,7 +24,12 @@ pub enum Request {
     Data(Vec<u8>),
     Resize(u16, u16),
     Files(Job),
-    Ask(Model, String),
+    Ask {
+        model: Model,
+        question: String,
+        history: String,
+        paths: Vec<String>,
+    },
     Stop,
 }
 pub enum Event {
@@ -32,6 +38,7 @@ pub enum Event {
     Trust(String, oneshot::Sender<bool>),
     Ready,
     Output(Vec<u8>),
+    Commands(crate::commands::Commands),
     Stats(Stats),
     Files(Change),
     Error(String),
@@ -152,6 +159,13 @@ async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Resul
         while let Some(work) = file_rx.recv().await {
             let job = match work {
                 Work::File(j) => j,
+                Work::Attachments(paths, mut reply) => {
+                    tokio::select! {
+                        _=reply.closed()=>{},
+                        result=files::attachments(sftp.as_ref(),paths)=>{let _=reply.send(result);}
+                    }
+                    continue;
+                }
                 Work::Suggest(path, terminal) => {
                     let entries = if let Some(s) = &sftp {
                         files::list(s, &path)
@@ -182,6 +196,20 @@ async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Resul
     });
     let mut agent: Option<tokio::task::AbortHandle> = None;
 
+    let command_ssh = ssh.clone();
+    let command_events = tx.clone();
+    tasks.spawn(async move {
+        if let Ok(Ok(bytes)) = timeout(
+            Duration::from_secs(8),
+            collect(&command_ssh, crate::commands::LIST, 1 << 20),
+        )
+        .await
+        {
+            let _ = command_events
+                .send(Event::Commands(crate::commands::Commands::parse(&bytes)))
+                .await;
+        }
+    });
     let usage_ssh = ssh.clone();
     let mut usage_task: Option<tokio::task::AbortHandle> = None;
     let events = tx.clone();
@@ -220,11 +248,12 @@ async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Resul
                         let _=events.send(Event::Usage(path,usage)).await;
                     }));
                 }
-                Some(Request::Ask(m,p))=>{
+                Some(Request::Ask{model,question,history,paths})=>{
+                    let files=file_tx.clone();
                     let events=tx.clone();
 
                     agent=Some(tasks.spawn(async move{
-                        let msg=run_agent(&events,m,p).await.unwrap_or_else(|e|format!("AI · {e:#}"));
+                        let msg=run_agent(&events,model,question,history,paths,files).await.unwrap_or_else(|e|format!("AI · {e:#}"));
                         let _=events.send(Event::Answer(msg)).await;
                     }));
                 }
@@ -274,7 +303,7 @@ fn parse(buf: &[u8]) -> Result<Stats> {
     })
 }
 async fn sample(ssh: &Ssh) -> Result<Stats> {
-    parse(&collect(ssh, SAMPLE).await?)
+    parse(&collect(ssh, SAMPLE, 4096).await?)
 }
 pub struct Usage {
     pub bytes: u64,
@@ -310,7 +339,7 @@ fn parse_usage(data: &[u8]) -> Result<Usage> {
     })
 }
 async fn usage(ssh: &Ssh, path: &str) -> Result<Usage> {
-    parse_usage(&collect(ssh, &usage_command(path)?).await?)
+    parse_usage(&collect(ssh, &usage_command(path)?, 4096).await?)
 }
 #[test]
 fn directory_usage() {
@@ -323,14 +352,14 @@ fn directory_usage() {
     let u = parse_usage(b"512\t.\n1\n1024\n").unwrap();
     assert!(u.partial && u.bytes * 2 == u.total);
 }
-async fn collect(ssh: &Ssh, command: &str) -> Result<Vec<u8>> {
+async fn collect(ssh: &Ssh, command: &str, limit: usize) -> Result<Vec<u8>> {
     let mut ch = ssh.channel_open_session().await?;
     ch.exec(true, command).await?;
     let mut buf = vec![];
     while let Some(msg) = ch.wait().await {
         match msg {
             ChannelMsg::Data { data } => {
-                ensure!(buf.len() < 4096, "异常采样");
+                ensure!(buf.len() + data.len() <= limit, "异常采样");
                 buf.extend_from_slice(&data);
             }
             ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::Failure => break,
@@ -345,8 +374,29 @@ fn stats() {
     assert_eq!((s.cpu, s.rx, s.tx, s.gpu), (30., 10, 30, Some(8.)));
 }
 
-async fn run_agent(tx: &Tx, m: Model, mut prompt: String) -> Result<String> {
-    let mut budget = ai::Budget::new(&m)?;
+async fn run_agent(
+    tx: &Tx,
+    m: Model,
+    question: String,
+    history: String,
+    paths: Vec<String>,
+    files: mpsc::UnboundedSender<Work>,
+) -> Result<String> {
+    let attachments = if paths.is_empty() {
+        String::new()
+    } else {
+        let (send, result) = oneshot::channel();
+        files
+            .send(Work::Attachments(paths, send))
+            .map_err(|_| anyhow::anyhow!("文件服务已关闭"))?;
+        result.await??
+    };
+    let (m, mut budget, mut prompt) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let budget = ai::Budget::new(&m)?;
+        let prompt = budget.prepare(&question, &history, &attachments)?;
+        Ok((m, budget, prompt))
+    })
+    .await??;
     for turn in 0..=5 {
         let answer = ai::ask(&m, &mut budget, &prompt).await?;
         let Some(proposal) = ai::instruction(&answer) else {
@@ -372,4 +422,42 @@ async fn run_agent(tx: &Tx, m: Model, mut prompt: String) -> Result<String> {
         prompt = budget.follow_up(&prompt, &cmd, &clean)?;
     }
     unreachable!()
+}
+
+#[tokio::test]
+async fn enter_sends_question_once_without_review() -> Result<()> {
+    use crate::{Action, App, Route};
+    let dir = tempfile::tempdir()?;
+    let mut app = App::new(dir.path().join("vault.json"));
+    let model = &mut app.vault.as_mut().unwrap().config.model;
+    model.url = "https://example.com/v1".into();
+    model.name = "test".into();
+    let (send, mut rx) = mpsc::unbounded_channel();
+    app.sess.conn = Some(Connection {
+        send,
+        events: mpsc::channel(1).1,
+        task: tokio::spawn(async {}),
+    });
+    app.sess.ready = true;
+    app.sess.term.output(b"recent error\r\nroot@host:~# ");
+    app.sess.term.line = "检查 @/tmp/app.log".into();
+    app.sess.term.refs.push("/tmp/app.log".into());
+    app.action(Action::Submit(Route::Ask));
+    assert!(app.sess.term.busy && app.sess.term.line.is_empty());
+    let Request::Ask {
+        question,
+        history,
+        paths,
+        model,
+    } = rx.try_recv()?
+    else {
+        panic!("wrong route")
+    };
+    assert_eq!(model.name, "test");
+    assert_eq!(question, "检查 @/tmp/app.log");
+    assert!(history.contains("recent error"));
+    assert_eq!(paths, ["/tmp/app.log"]);
+    app.action(Action::Submit(Route::Ask));
+    assert!(rx.try_recv().is_err());
+    Ok(())
 }

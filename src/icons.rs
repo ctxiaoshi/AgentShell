@@ -160,3 +160,27 @@ fn render_assets() {
         assert_eq!(texture(&ctx, i.0).resolution(), [48, 48]);
     }
 }
+
+pub fn app_icon() -> IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/app.png"))
+        .expect("invalid application icon")
+}
+pub fn logo(ui: &mut Ui, size: f32) {
+    let id = Id::unique("application-icon");
+    let handle = ui
+        .ctx()
+        .data(|data| data.get_temp::<TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let icon = app_icon();
+            let img = ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            let handle = ui
+                .ctx()
+                .load_texture("AgentShell", img, TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(id, handle.clone()));
+            handle
+        });
+    ui.image((handle.id(), Vec2::splat(size)));
+}
