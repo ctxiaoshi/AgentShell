@@ -273,10 +273,17 @@ impl Completer {
         }
         let terminal = self.query.as_ref()?.terminal;
         let width = if terminal { 300. } else { 238. };
-        let height = 28. * self.matches.len().min(7) as f32;
+        const ROW: f32 = 28.;
+        const INSET: f32 = 12.; // Two 5-point margins and a 1-point border.
+        let rows = self.matches.len().min(if terminal { 7 } else { 12 });
         let bounds = ctx.content_rect();
-        if pos.y + height + 22. > bounds.bottom() {
-            pos.y -= height + 44.;
+        let below = bounds.bottom() - pos.y - INSET - 4.;
+        let above = pos.y - 32. - bounds.top() - INSET - 4.;
+        let flip = below < ROW * rows as f32 && above > below;
+        let space = if flip { above } else { below };
+        let height = ROW * (space / ROW).floor().clamp(1., rows as f32);
+        if flip {
+            pos.y -= height + INSET + 32.;
         }
         pos.x = pos.x.min(bounds.right() - width - 22.);
         let mut picked = None;
@@ -291,16 +298,19 @@ impl Completer {
                     .inner_margin(5)
                     .stroke(Stroke::new(1., BORDER))
                     .show(ui, |ui| {
+                        // Area remembers its last size. A max height alone cannot
+                        // grow a popup that previously held just one or two rows.
                         ui.set_width(width);
+                        ui.set_height(height);
                         ui.spacing_mut().item_spacing.y = 0.;
                         ScrollArea::vertical()
-                            .max_height(height)
+                            .min_scrolled_height(ROW)
                             .id_salt("suggest")
                             .show(ui, |ui| {
                                 for (i, j) in self.matches.iter().enumerate() {
                                     let e = &self.entries[*j];
                                     let (r, response) = ui.allocate_exact_size(
-                                        vec2(ui.available_width(), 28.),
+                                        vec2(ui.available_width(), ROW),
                                         Sense::click(),
                                     );
                                     let selected = self.chosen == Some(i);
@@ -343,6 +353,49 @@ impl Completer {
         }
         picked.and_then(|i| self.take(i, false))
     }
+}
+
+#[test]
+fn address_popup_grows_after_a_short_list() {
+    let ctx = Context::default();
+    let mut menu = Completer::default();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut draw = |count: usize, height| {
+        menu.update(Query::address("/", 1), &tx);
+        menu.receive(
+            "/".into(),
+            (0..count)
+                .map(|i| Entry {
+                    name: format!("dir{i}"),
+                    link: false,
+                    dir: true,
+                    size: 0,
+                })
+                .collect(),
+        );
+        let mut rect = Rect::NOTHING;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., height))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let id = ui.scope_id().with(("paths", false));
+                    menu.popup(ui, pos2(500., 80.));
+                    rect = ctx.memory(|m| m.area_rect(id)).unwrap();
+                },
+            );
+            out.textures_delta.clear();
+        }
+        rect
+    };
+    let short = draw(2, 700.);
+    let long = draw(30, 700.);
+    let small = draw(30, 280.);
+    assert!(long.height() >= 12. * 28., "{short:?} -> {long:?}");
+    assert!(small.top() >= 80. && small.bottom() <= 280., "{small:?}");
+    assert_eq!(draw(2, 700.).height(), short.height());
 }
 
 #[test]

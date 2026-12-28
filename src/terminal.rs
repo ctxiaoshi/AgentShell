@@ -164,6 +164,7 @@ pub struct Terminal {
     echo_pending: bool,
     parts: VecDeque<Part>,
     back: String,
+    ignore_scroll_tail: bool,
     dirty: bool,
     running: Option<Run>,
     offer: Option<(bool, ResultTx)>,
@@ -255,6 +256,32 @@ fn cd_target(command: &str, cwd: Option<&str>) -> Option<String> {
         Some(crate::files::join(cwd?, path))
     }
 }
+fn command_input(event: &Event) -> bool {
+    match event {
+        Event::Text(text)
+        | Event::Paste(text)
+        | Event::Ime(ImeEvent::Commit(text) | ImeEvent::Preedit { text, .. }) => !text.is_empty(),
+        Event::Cut => true,
+        Event::Key {
+            key:
+                Key::Backspace
+                | Key::Delete
+                | Key::Enter
+                | Key::Tab
+                | Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::Home
+                | Key::End,
+            pressed: true,
+            modifiers,
+            ..
+        } => modifiers.is_none(),
+        _ => false,
+    }
+}
+
 fn raw_bytes(event: &Event, bracketed: bool) -> Option<Vec<u8>> {
     match event {
         Event::Paste(t) => {
@@ -333,6 +360,7 @@ impl Default for Terminal {
             refs: vec![],
             anchor: Pos2::ZERO,
             commands: Default::default(),
+            ignore_scroll_tail: false,
             history: vec![],
             draft: Default::default(),
             index: 0,
@@ -951,11 +979,34 @@ impl Terminal {
             let _ = tx.send(Request::Project(id, dir));
         }
         let ready = active && !self.direct() && self.line.is_empty();
+        // Check before history, completion and the line editor consume their events.
+        let follow_input = active
+            && (!self.busy || self.running.is_some())
+            && ui.input(|i| i.events.iter().any(command_input));
+        if follow_input && !self.direct() {
+            self.focus = true;
+        }
+        // A wheel notch is spread over several frames. Discard its remaining
+        // motion locally until the user scrolls again.
+        if follow_input {
+            self.ignore_scroll_tail = true;
+        } else if self.ignore_scroll_tail {
+            self.ignore_scroll_tail = ui.input(|i| {
+                i.is_scrolling() && !i.events.iter().any(|e| {
+                    matches!(e, Event::MouseWheel { source, .. } if *source != MouseWheelSource::Momentum)
+                })
+            });
+        }
         let mut decision = None;
         let mut action = None;
         ScrollArea::vertical()
             .id_salt("transcript")
+            .scroll_source(scroll_area::ScrollSource {
+                mouse_wheel: !self.ignore_scroll_tail,
+                ..Default::default()
+            })
             .auto_shrink([false, false])
+            .animated(false)
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 ui.set_width((rect.width() - 12.).max(80.));
@@ -1002,6 +1053,9 @@ impl Terminal {
                     shell.is_some(),
                 );
                 action = self.grid(ui, tx, active, vec2(cell, line), live, shell.as_ref());
+                if follow_input {
+                    ui.scroll_to_cursor(Some(Align::BOTTOM));
+                }
             });
         if let Some(value) = decision {
             self.decide(tx, value);
@@ -1158,7 +1212,9 @@ impl Terminal {
             return None;
         }
         let id = ui.scope_id().with("shell-line");
-        if active && (self.focus || ui.memory(|m| m.focused().is_none())) {
+        if !active {
+            ui.memory_mut(|m| m.surrender_focus(id));
+        } else if self.focus || ui.memory(|m| m.focused().is_none()) {
             ui.memory_mut(|m| m.request_focus(id));
             self.focus = false;
         }
@@ -1357,6 +1413,80 @@ fn transcript() {
     t.answer("why", "\x1b[2Jresult");
     let c = t.context(12000);
     assert!(c.contains("error") && c.contains("result") && !c.contains('\x1b'));
+}
+
+#[test]
+fn editing_returns_to_the_live_prompt() {
+    let ctx = Context::default();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let frame = |term: &mut Terminal, active, events| {
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 320.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                term.show(ui, &tx, active);
+            },
+        );
+        output.textures_delta.clear();
+    };
+    let mut t = Terminal::default();
+    frame(&mut t, true, vec![]);
+    t.output("output\r\n".repeat(90).as_bytes());
+    t.output(b"dev@demo:~$ ");
+    t.history.push("pwd".into());
+    t.reset_line();
+    for _ in 0..4 {
+        frame(&mut t, true, vec![]);
+    }
+    let bottom_line = 298.0..=320.;
+    assert!(bottom_line.contains(&t.anchor.y), "{:?}", t.anchor);
+    for (event, expected) in [
+        (Event::Text("l".into()), "l"),
+        (Event::Paste("s".into()), "ls"),
+        (
+            Event::Key {
+                key: Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            "pwd",
+        ),
+    ] {
+        frame(
+            &mut t,
+            true,
+            vec![
+                Event::PointerMoved(pos2(250., 130.)),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., 480.),
+                    phase: TouchPhase::Move,
+                    source: MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        frame(&mut t, true, vec![]);
+        assert!(t.anchor.y > 400., "{:?}", t.anchor);
+        t.output(b"\r\ndev@demo:~$ ");
+        frame(&mut t, false, vec![Event::Text("elsewhere".into())]);
+        frame(&mut t, true, vec![]);
+        assert!(t.anchor.y > 400., "{:?}", t.anchor);
+        frame(&mut t, true, vec![event]);
+        frame(&mut t, true, vec![]);
+        assert_eq!(t.line, expected);
+        assert!(bottom_line.contains(&t.anchor.y), "{:?}", t.anchor);
+        t.output(b"\r\ndev@demo:~$ ");
+        for _ in 0..4 {
+            frame(&mut t, true, vec![]);
+        }
+        assert!(bottom_line.contains(&t.anchor.y), "{:?}", t.anchor);
+    }
 }
 
 #[test]
