@@ -94,63 +94,6 @@ fn frame() -> Frame {
 }
 impl App {
     pub fn panels(&mut self, ui: &mut Ui) {
-        Panel::top("top")
-            .frame(
-                Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(Margin::symmetric(13, 6)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if tool(
-                        ui,
-                        if self.hide_hosts {
-                            "panel-left-open"
-                        } else {
-                            "panel-left-close"
-                        },
-                        "主机列表",
-                    ) {
-                        self.hide_hosts = !self.hide_hosts;
-                    }
-                    if self.sess.host.is_some() && tool(ui, "plus", "添加主机") {
-                        self.dialog = Some(add_host());
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if tool(ui, "settings", "设置") {
-                            self.settings(Page::Display);
-                        }
-                        if tool(ui, "lock", "锁定  Ctrl+Shift+L") {
-                            if self.vault.as_ref().unwrap().protected() {
-                                self.lock(ui.ctx())
-                            } else {
-                                self.settings(Page::Security);
-                                self.notice = "请先设置主密码".into()
-                            }
-                        }
-                        ui.separator();
-                        if icons::button(
-                            ui,
-                            "panel-right",
-                            "文件管理",
-                            if self.hide_files {
-                                Color32::TRANSPARENT
-                            } else {
-                                SELECTED
-                            },
-                            if self.hide_files { MUTED } else { ACCENT },
-                        ) {
-                            self.hide_files = !self.hide_files;
-                            if !self.hide_files && self.sess.ready && !self.sess.working {
-                                self.refresh();
-                            }
-                        }
-                    });
-                });
-            });
-        if self.vault.is_none() {
-            return;
-        }
         Panel::bottom("bottom")
             .frame(
                 Frame::new()
@@ -222,16 +165,23 @@ impl App {
                 .show(ui, |ui| self.hosts(ui));
         }
         if !self.hide_files {
+            // Keep space for terminal controls when both side panels are wide.
+            let max_width = (ui.available_width() - 380.).clamp(270., 430.);
             Panel::right("files")
                 .default_size(282.)
-                .size_range(270.0..=430.0)
+                .size_range(270.0..=max_width)
                 .frame(frame())
                 .show(ui, |ui| self.files(ui));
         }
         CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(14))
+            .frame(Frame::new().fill(BG).inner_margin(Margin {
+                top: 9,
+                left: 14,
+                right: 14,
+                bottom: 14,
+            }))
             .show(ui, |ui| self.shell(ui));
-        if self.sess.term.picking && self.dialog.is_none() {
+        if self.vault.is_some() && self.sess.term.picking && self.dialog.is_none() {
             self.picker(ui.ctx())
         }
     }
@@ -243,6 +193,11 @@ impl App {
                 self.vault.as_ref().unwrap().config.hosts.len().to_string(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.;
+                if tool(ui, "panel-left-close", "收起主机列表") {
+                    self.hide_hosts = true;
+                    self.sess.term.focus = true;
+                }
                 if tool(ui, "plus", "添加主机") {
                     self.dialog = Some(add_host())
                 }
@@ -517,46 +472,109 @@ impl App {
             self.sess.term.focus = true;
         }
     }
-    fn shell(&mut self, ui: &mut Ui) {
-        if self.sess.host.is_none() {
-            self.start_page(ui);
-            return;
+    fn file_toggle(&mut self, ui: &mut Ui, compact: bool) {
+        let clicked = if compact {
+            tool(
+                ui,
+                "panel-right",
+                if self.hide_files {
+                    "展开文件管理"
+                } else {
+                    "收起文件管理"
+                },
+            )
+        } else {
+            icons::button(
+                ui,
+                "panel-right",
+                "文件管理",
+                if self.hide_files {
+                    Color32::TRANSPARENT
+                } else {
+                    SELECTED
+                },
+                if self.hide_files { MUTED } else { ACCENT },
+            )
+        };
+        if clicked {
+            self.hide_files = !self.hide_files;
+            if !self.hide_files && self.sess.ready && !self.sess.working {
+                self.refresh();
+            }
         }
+    }
+    fn shell(&mut self, ui: &mut Ui) {
         let mut disconnect = false;
+        let mut lock = false;
         ui.horizontal(|ui| {
-            icons::mark(ui, "terminal", 17., MUTED);
-            if let Some(idx) = self.sess.host {
-                ui.add(
-                    Label::new(
-                        RichText::new(&self.vault.as_ref().unwrap().config.hosts[idx].name)
-                            .strong(),
-                    )
-                    .truncate(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            if self.hide_hosts && tool(ui, "panel-left-open", "展开主机列表") {
+                self.hide_hosts = false;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let compact = ui.available_width() < 530.;
+                if tool(ui, "settings", "设置") {
+                    self.settings(Page::Display);
+                }
+                lock = tool(ui, "lock", "锁定  Ctrl+Shift+L");
+                self.file_toggle(ui, compact);
+                ui.separator();
+                if let Some(idx) = self.sess.host {
                     if !self.sess.ready && self.sess.conn.is_none() {
-                        if primary(ui, "重新连接") {
+                        let reconnect = if compact {
+                            tool(ui, "rotate-cw", "重新连接")
+                        } else {
+                            primary(ui, "重新连接")
+                        };
+                        if reconnect {
                             self.connect(idx);
                         }
-                    } else if tool(ui, "unplug", "断开连接") {
-                        disconnect = true;
+                    } else {
+                        disconnect = tool(ui, "unplug", "断开连接");
                     }
                     if tool(ui, "trash", "清屏并清除终端上下文") {
                         self.sess.term.clear()
                     }
-                    self.execution_menu(ui);
-                    if self.sess.term.awaiting() {
-                        ui.colored_label(MUTED, "等待确认");
-                    } else if self.sess.term.busy {
-                        if ui.button("停止 AI").clicked() {
-                            self.request(Request::Stop);
-                            self.sess.term.stop();
-                        }
-                        ui.spinner();
+                }
+                self.execution_menu(ui);
+                if self.sess.term.awaiting() {
+                    ui.colored_label(MUTED, "等待确认");
+                } else if self.sess.term.busy {
+                    let stop = if compact {
+                        tool(ui, "x", "停止 AI")
+                    } else {
+                        ui.button("停止 AI").clicked()
+                    };
+                    if stop {
+                        self.request(Request::Stop);
+                        self.sess.term.stop();
                     }
-                });
-            }
+                    ui.spinner();
+                }
+                if let Some(idx) = self.sess.host
+                    && ui.available_width() >= 54.
+                {
+                    let name = &self.vault.as_ref().unwrap().config.hosts[idx].name;
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        icons::mark(ui, "terminal", 17., MUTED);
+                        ui.add(Label::new(RichText::new(name).strong()).truncate())
+                            .on_hover_text(name);
+                    });
+                }
+            });
         });
+        if lock {
+            if self.vault.as_ref().unwrap().protected() {
+                self.lock(ui.ctx());
+                return;
+            }
+            self.settings(Page::Security);
+            self.notice = "请先设置主密码".into();
+        }
+        if self.sess.host.is_none() {
+            self.start_page(ui);
+            return;
+        }
         ui.separator();
         if disconnect {
             self.disconnected();
@@ -965,4 +983,53 @@ fn drop_only_into_file_panel() {
         });
         out.textures_delta.clear();
     }
+}
+
+#[test]
+fn header_tools_work_without_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().join("config.json"));
+    let ctx = Context::default();
+    theme(&ctx);
+    let click = |app: &mut App, x| {
+        let pos = pos2(x, 24.);
+        for phase in 0..4 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    events: if phase < 2 {
+                        vec![]
+                    } else {
+                        vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed: phase == 2,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ]
+                    },
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1320., 820.))),
+                    ..Default::default()
+                },
+                |ui| app.panels(ui),
+            );
+            out.textures_delta.clear();
+        }
+    };
+    click(&mut app, 207.);
+    assert!(app.hide_hosts);
+    click(&mut app, 27.);
+    assert!(!app.hide_hosts);
+    click(&mut app, 177.);
+    assert!(matches!(app.dialog.take(), Some(Dialog::Host(_))));
+    click(&mut app, 1200.);
+    assert!(!app.hide_files);
+    click(&mut app, 910.);
+    assert!(app.hide_files);
+    click(&mut app, 1292.);
+    assert!(matches!(app.dialog.take(), Some(Dialog::Settings(_))));
+    click(&mut app, 1261.);
+    assert!(matches!(app.dialog.take(), Some(Dialog::Settings(_))));
+    assert_eq!(app.notice, "请先设置主密码");
 }

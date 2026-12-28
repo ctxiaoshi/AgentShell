@@ -166,6 +166,7 @@ impl Form {
                             }
                             self.auth = i;
                             self.error.clear();
+                            ui.ctx().request_discard("recenter the resized host form");
                         }
                     }
                 });
@@ -225,27 +226,33 @@ impl Form {
                     .on_hover_text(txt);
             });
             ui.separator();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if panels::primary(
-                    ui,
-                    if new {
-                        "保存并连接"
-                    } else {
-                        "保存修改"
-                    },
-                ) {
-                    save = Some(new);
-                }
-                if new && ui.add_sized([88., 36.], Button::new("仅保存")).clicked() {
-                    save = Some(false);
-                }
-                if ui
-                    .add_sized([72., 36.], Button::new("取消").frame(false))
-                    .clicked()
-                {
-                    close = true;
-                }
-            });
+            // Only the button row belongs to the footer. Filling the previous
+            // modal's remaining height would prevent a shorter form shrinking.
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 36.),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if panels::primary(
+                        ui,
+                        if new {
+                            "保存并连接"
+                        } else {
+                            "保存修改"
+                        },
+                    ) {
+                        save = Some(new);
+                    }
+                    if new && ui.add_sized([88., 36.], Button::new("仅保存")).clicked() {
+                        save = Some(false);
+                    }
+                    if ui
+                        .add_sized([72., 36.], Button::new("取消").frame(false))
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                },
+            );
         });
         if let Some(connect) = save {
             let Some(port) = self.port.trim().parse::<u16>().ok().filter(|p| *p > 0) else {
@@ -268,5 +275,73 @@ impl Form {
             }
         }
         close
+    }
+}
+
+#[test]
+fn auth_switch_restores_form_height() {
+    let ctx = Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().join("config.json"));
+    let Dialog::Host(mut form) = form(None, Host::default()) else {
+        unreachable!()
+    };
+    for height in [820., 660.] {
+        let mut measure = |auth| {
+            let mut pos = Pos2::ZERO;
+            for pass in 0..6 {
+                let events = if matches!(pass, 2 | 3) {
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: pass == 2,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]
+                } else {
+                    vec![]
+                };
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        events,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(990., height))),
+                        ..Default::default()
+                    },
+                    |_| {
+                        assert!(!form.show(&ctx, &mut app));
+                    },
+                );
+                if pass == 1 {
+                    let label = ["密码", "私钥", "OpenSSH 证书"][auth];
+                    pos = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Text(t) if t.galley.job.text == label => {
+                                Some(t.pos + 0.5 * t.galley.size())
+                            }
+                            _ => None,
+                        })
+                        .expect("authentication button");
+                }
+                out.textures_delta.clear();
+            }
+            assert_eq!(form.auth, auth);
+            let rect = ctx
+                .memory(|m| m.area_rect(Id::unique("host-form")))
+                .unwrap();
+            assert!(
+                (rect.center().y - height / 2.).abs() <= 1. && rect.height() <= height,
+                "{rect:?}"
+            );
+            rect.height()
+        };
+        let sizes = [0, 1, 2, 1, 0].map(&mut measure);
+        assert!(sizes[0] < sizes[1] && sizes[1] < sizes[2], "{sizes:?}");
+        assert_eq!(sizes[1], sizes[3], "{sizes:?}");
+        assert_eq!(sizes[0], sizes[4], "{sizes:?}");
     }
 }
