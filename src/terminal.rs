@@ -124,7 +124,7 @@ impl Selection {
     }
 }
 // Preserve the prompt that accompanied a submission. A later cd or command
-// result must not change the path, branch or timing on earlier rows.
+// result must not change the path, branch or exit status on earlier rows.
 struct Echo {
     text: String,
     prefix: usize,
@@ -1857,9 +1857,8 @@ fn themed_prompt_preserves_pty_and_history() {
     t.execute(&tx);
     assert!(matches!(rx.try_recv(),Ok(Request::Data(data)) if data == b"git status\r"));
     t.output(b"git status\r\n100%");
-    assert!(t.decoration.metrics.elapsed.is_none());
+    assert_eq!(t.decoration.metrics.exit, None);
     t.output(b"\r\n\x1b]133;D;1\x07dev@host:~/app$ ");
-    assert!(t.decoration.metrics.elapsed.is_some());
     assert_eq!(t.decoration.metrics.exit, Some(1));
     assert!(t.context(4096).contains("dev@host:~/app$ git status"));
     assert!(!t.context(4096).contains("exit 1"));
@@ -1954,19 +1953,19 @@ fn submitted_prompts_keep_their_own_metrics_on_screen_in_scrollback_and_around_a
         rendered
     };
     frame(&mut t);
-    for ms in [123, 456] {
-        t.decoration.metrics.elapsed = Some(Duration::from_millis(ms));
+    for (code, label) in [(0, "OK"), (1, "exit 1")] {
+        t.decoration.metrics.exit = Some(code);
         t.line = "pwd".into();
         t.execute(&tx);
-        assert!(frame(&mut t).contains(&format!("{ms}ms")));
+        assert!(frame(&mut t).iter().any(|s| s == label));
         t.output(b"pwd\r\n/home/dev/app\r\ndev@box:~/app$ ");
     }
     let check = |rendered: Vec<String>| {
-        let timings = rendered
+        let statuses = rendered
             .iter()
-            .filter(|s| matches!(s.as_str(), "123ms" | "456ms"))
+            .filter(|s| matches!(s.as_str(), "OK" | "exit 1"))
             .collect::<Vec<_>>();
-        assert_eq!(timings, ["123ms", "456ms"], "{rendered:?}");
+        assert_eq!(statuses, ["OK", "exit 1"], "{rendered:?}");
     };
     check(frame(&mut t));
     t.output("more\r\n".repeat(32).as_bytes());
@@ -1976,7 +1975,7 @@ fn submitted_prompts_keep_their_own_metrics_on_screen_in_scrollback_and_around_a
     check(frame(&mut t));
     let raw = t.context(16384);
     assert_eq!(raw.matches("dev@box:~/app$ pwd").count(), 2);
-    assert!(!raw.contains("123ms") && raw.contains("reply"));
+    assert!(!raw.contains("exit 1") && raw.contains("reply"));
 }
 
 #[test]

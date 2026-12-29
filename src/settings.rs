@@ -649,7 +649,6 @@ impl Settings {
                 r.right_top()
             } else {
                 let metrics = Metrics {
-                    elapsed: Some(Duration::from_millis(128)),
                     exit: Some(0),
                     project: Project {
                         branch: "main".into(),
@@ -717,7 +716,7 @@ impl Settings {
             ui.columns(2, |cols| {
                 for (col, label, on) in [
                     (0, "显示用户和主机", &mut options.identity),
-                    (1, "命令耗时与状态", &mut options.timing),
+                    (1, "显示命令状态", &mut options.show_status),
                     (0, "历史建议  ·  → 补全", &mut options.suggest),
                     (1, "Git 与项目版本", &mut options.project),
                 ] {
@@ -738,7 +737,7 @@ impl Settings {
             } else if options.project {
                 "通过独立 SSH 通道查询 Git 和项目版本文件。星号表示有未提交的修改。"
             } else {
-                "仅在本机绘制。远端未提供退出码时只显示耗时，交互程序保留原样。"
+                "主题仅在本机绘制。远端提供退出码时可显示命令状态，交互程序保留原样。"
             },
         );
     }
@@ -763,6 +762,10 @@ fn theme_draft_roundtrip() -> anyhow::Result<()> {
         draft.prompt
     );
     let mut old = serde_json::to_value(&vault.config)?;
+    let mut legacy = old["prompt"].clone();
+    legacy.as_object_mut().unwrap().remove("show_status");
+    legacy["timing"] = false.into();
+    assert!(!serde_json::from_value::<prompt::Options>(legacy)?.show_status);
     old.as_object_mut().unwrap().remove("prompt");
     assert_eq!(
         serde_json::from_value::<vault::Config>(old)?.prompt,

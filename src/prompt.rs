@@ -1,8 +1,7 @@
 //! Client-side prompts. Decoration is never written into the PTY or the VT buffer.
-use crate::{ACCENT, BG, INK, MUTED, WARN, icons};
+use crate::{ACCENT, BG, INK, WARN, icons};
 use eframe::egui::*;
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Style {
@@ -30,7 +29,8 @@ pub struct Options {
     pub style: Style,
     pub accent: [u8; 3],
     pub identity: bool,
-    pub timing: bool,
+    #[serde(alias = "timing")]
+    pub show_status: bool,
     pub project: bool,
     pub suggest: bool,
 }
@@ -48,7 +48,7 @@ impl Default for Options {
             style: Style::Native,
             accent: COLORS[0],
             identity: true,
-            timing: true,
+            show_status: true,
             project: false,
             suggest: true,
         }
@@ -182,26 +182,24 @@ pub struct Project {
 }
 #[derive(Clone, Default)]
 pub struct Metrics {
-    pub elapsed: Option<Duration>,
     pub exit: Option<i32>,
     pub project: Project,
 }
 #[derive(Default)]
 pub struct Session {
     pub metrics: Metrics,
-    started: Option<Instant>,
+    awaiting_status: bool,
     requested: Option<String>,
     serial: u64,
 }
 impl Session {
     pub fn start(&mut self) {
-        self.started = Some(Instant::now());
-        self.metrics = Metrics::default();
+        self.awaiting_status = true;
+        self.metrics.exit = None;
         self.invalidate();
     }
     pub fn finish(&mut self, code: Option<i32>) {
-        if let Some(start) = self.started.take() {
-            self.metrics.elapsed = Some(start.elapsed());
+        if std::mem::take(&mut self.awaiting_status) {
             self.metrics.exit = code;
         }
     }
@@ -312,40 +310,28 @@ impl Options {
                 4.
             };
         let mut inline_status = None;
-        let status = match metrics.exit.filter(|_| self.timing) {
+        let exit = metrics.exit.filter(|_| self.show_status);
+        let status = match exit {
             Some(0) => Color32::from_rgb(113, 223, 164),
             Some(_) => Color32::from_rgb(255, 132, 137),
             None => accent,
         };
-        if self.timing
-            && let Some(elapsed) = metrics.elapsed
-        {
-            let duration = if elapsed.as_secs() >= 1 {
-                format!("{:.2}s", elapsed.as_secs_f32())
-            } else {
-                format!("{}ms", elapsed.as_millis())
-            };
-            let label = match metrics.exit {
-                Some(0) => format!("OK  {duration}"),
-                Some(n) => format!("exit {n}  {duration}"),
-                None => duration,
+        if let Some(code) = exit {
+            let label = match code {
+                0 => "OK".to_owned(),
+                n => format!("exit {n}"),
             };
             let w = p.layout_no_wrap(label.clone(), font.clone(), INK).size().x;
             if right - x > w + size * 9. {
-                let tint = if metrics.exit.is_some() {
-                    status
-                } else {
-                    MUTED
-                };
                 if single {
-                    inline_status = Some((label, tint));
+                    inline_status = Some(label);
                 } else {
                     p.text(
                         pos2(right, mid),
                         Align2::RIGHT_CENTER,
                         label,
                         font.clone(),
-                        tint,
+                        status,
                     );
                 }
                 right -= w + 14.;
@@ -485,9 +471,15 @@ impl Options {
                 x += arrow;
             }
         }
-        if let Some((label, tint)) = inline_status {
+        if let Some(label) = inline_status {
             x = p
-                .text(pos2(x, mid), Align2::LEFT_CENTER, label, font.clone(), tint)
+                .text(
+                    pos2(x, mid),
+                    Align2::LEFT_CENTER,
+                    label,
+                    font.clone(),
+                    status,
+                )
                 .right()
                 + 10.;
         }
