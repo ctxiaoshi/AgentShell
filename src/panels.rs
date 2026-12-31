@@ -237,6 +237,40 @@ fn frame() -> Frame {
         .fill(PANEL)
         .inner_margin(Margin::symmetric(12, 9))
 }
+
+fn connection_overlay(ui: &Ui, rect: Rect, label: &str) {
+    if rect.width() < 80. || rect.height() < 48. {
+        return;
+    }
+    let pen = ui.painter_at(rect);
+    pen.rect_filled(rect, 5., BG.gamma_multiply(0.92));
+    let center = rect.center();
+    let width = (rect.width() - 32.).min(280.);
+    let mut job =
+        text::LayoutJob::simple_singleline(label.to_owned(), FontId::proportional(14.), INK);
+    job.wrap.max_width = width - 26.;
+    job.wrap.max_rows = 1;
+    let text = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let group_width = text.size().x + 26.;
+    let origin = center - vec2(group_width / 2., 8.);
+    icons::draw(&pen, "terminal", origin + vec2(9., 0.), 18., ACCENT);
+    pen.galley(origin + vec2(26., -text.size().y / 2.), text, INK);
+    // Indeterminate progress stays inside the terminal, independent of scroll position.
+    let track = Rect::from_center_size(
+        center + vec2(0., 15.),
+        vec2(group_width.max(156.).min(width), 3.),
+    );
+    pen.rect_filled(track, 2., BORDER);
+    let phase = ui.input(|i| (i.time * 3.4).cos() as f32);
+    let segment = track.width() * 0.3;
+    let x = track.center().x + phase * (track.width() - segment) * 0.5;
+    pen.rect_filled(
+        Rect::from_center_size(pos2(x, track.center().y), vec2(segment, 3.)),
+        2.,
+        ACCENT,
+    );
+    ui.ctx().request_repaint_after(Duration::from_millis(16));
+}
 enum TabAction {
     Connect(usize),
     Open(Option<usize>),
@@ -1093,14 +1127,27 @@ impl App {
             {
                 self.action(act);
             }
-        } else if self.sess.has_tab() {
-            if self.sess.conn.is_some() {
-                ui.spinner();
-            }
+        } else {
+            let connecting = self.sess.conn.is_some();
+            let rect = ui.available_rect_before_wrap();
             let (tx, _) = tokio::sync::mpsc::unbounded_channel();
             ui.push_id(("terminal", self.sess.tab), |ui| {
+                if connecting {
+                    ui.disable();
+                }
                 self.sess.term.show(ui, &tx, false)
             });
+            if connecting {
+                let label = if let Some(i) = self.sess.host {
+                    format!(
+                        "正在连接 {}",
+                        self.vault.as_ref().unwrap().config.hosts[i].name
+                    )
+                } else {
+                    "正在启动本地终端".to_owned()
+                };
+                connection_overlay(ui, rect, &label);
+            }
         }
     }
     fn picker(&mut self, ctx: &Context) {

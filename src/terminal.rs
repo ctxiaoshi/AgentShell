@@ -133,6 +133,11 @@ struct Echo {
     shell: crate::prompt::Prompt,
     metrics: crate::prompt::Metrics,
 }
+struct ClearEcho {
+    line: String,
+    command: String,
+    saw_newline: bool,
+}
 struct Grid {
     rect: Rect,
     layout: Vec<GridRow>,
@@ -164,6 +169,7 @@ pub struct Terminal {
     pub decoration: crate::prompt::Session,
     echoes: VecDeque<Echo>,
     echo_pending: bool,
+    clear_echo: Option<ClearEcho>,
     parts: VecDeque<Part>,
     back: String,
     ignore_scroll_tail: bool,
@@ -361,6 +367,7 @@ impl Default for Terminal {
             decoration: Default::default(),
             echoes: Default::default(),
             echo_pending: false,
+            clear_echo: None,
             line: String::new(),
             refs: vec![],
             anchor: Pos2::ZERO,
@@ -395,6 +402,9 @@ impl Terminal {
             .nth(r.into())
             .unwrap_or_default();
         self.pending = !prompt(&row);
+        if let Some(clear) = &mut self.clear_echo {
+            clear.saw_newline |= data.contains(&b'\n');
+        }
         if !self.pending || data.contains(&b'\n') || s.alternate_screen() {
             self.echo_pending = false;
         }
@@ -454,8 +464,13 @@ impl Terminal {
                         && row.starts_with(prefix)
                         && row.trim_end().chars().last() == run.prompt.trim_end().chars().last()));
         }
-        if !self.pending && !s.alternate_screen() {
+        if s.alternate_screen() {
+            self.clear_echo = None;
+        } else if !self.pending {
             self.vt.callbacks_mut().directory = None;
+            if self.clear_echo.is_some() {
+                self.finish_clear();
+            }
         }
     }
     pub fn awaiting(&self) -> bool {
@@ -505,6 +520,7 @@ impl Terminal {
             .map(|(r, c)| format!("\x1b[{};{}R", r + 1, c + 1).into_bytes())
     }
     pub fn disconnected(&mut self) {
+        self.clear_echo = None;
         self.vt.callbacks_mut().directory = None;
         self.cwd = None;
         self.cd_target = None;
@@ -615,6 +631,7 @@ impl Terminal {
         self.clear_display();
     }
     fn clear_display(&mut self) {
+        self.clear_echo = None;
         let last = self.prompt_line();
         let modes = self.vt.screen().input_mode_formatted();
         let (r, c) = self.dimensions();
@@ -622,6 +639,46 @@ impl Terminal {
         self.vt.process(&modes);
         self.vt.process(last.as_bytes());
         self.clear_history();
+    }
+    // Some PTYs echo the command after the local clear, then only erase
+    // scrollback or erase from the cursor down. Wait for the new prompt.
+    fn finish_clear(&mut self) {
+        let live = self.live();
+        // A mode change alone can leave the old prompt in place before the
+        // echo arrives. Don't consume the pending clear on that packet.
+        let Some((above, _)) = live.rsplit_once('\n') else {
+            if self
+                .clear_echo
+                .as_ref()
+                .is_some_and(|echo| echo.saw_newline)
+            {
+                self.clear_echo = None;
+            }
+            return;
+        };
+        let Some(echo) = self.clear_echo.take() else {
+            return;
+        };
+        let above = above.trim();
+        if !above.is_empty() && above != echo.line.trim() && above != echo.command.trim() {
+            return; // Keep errors, shell hooks and any unrelated output.
+        }
+        let s = self.vt.screen();
+        let (r, c) = s.cursor_position();
+        let (rows, cols) = s.size();
+        if r > 0 && s.row_wrapped(r - 1) {
+            return;
+        }
+        // Rebuild only the screen, never inject a synthetic escape into the
+        // live decoder (a packet can end halfway through a control sequence).
+        let mut fresh = Parser::new(rows, cols, 1500);
+        fresh.process(&s.state_formatted());
+        if r > 0 {
+            fresh.process(format!("\x1b[H\x1b[{r}M\x1b[1;{}H", c + 1).as_bytes());
+        }
+        std::mem::swap(self.vt.screen_mut(), fresh.screen_mut());
+        self.back.clear();
+        self.dirty = true;
     }
     fn clear_history(&mut self) {
         self.back.clear();
@@ -795,14 +852,21 @@ impl Terminal {
         self.vt.callbacks_mut().directory = None;
         self.cd_target = cd_target(command, self.directory());
         // Some terminfo entries only send ED 2, which leaves scrollback intact.
-        if (command.trim() == "clear"
+        self.clear_echo = None;
+        if (command.trim().eq_ignore_ascii_case("clear")
             || command.trim().eq_ignore_ascii_case("cls")
             || command.trim().eq_ignore_ascii_case("Clear-Host"))
             && !self.direct()
         {
             self.clear_display();
+            self.clear_echo = Some(ClearEcho {
+                line: format!("{prompt}{command}"),
+                command: command.to_owned(),
+                saw_newline: false,
+            });
+        } else {
+            self.echo_pending = self.record_prompt(prompt, command);
         }
-        self.echo_pending = self.record_prompt(prompt, command);
         if !command.trim().is_empty() {
             self.decoration.start();
             self.vt.callbacks_mut().exit = None;
@@ -2002,6 +2066,45 @@ fn clear_removes_scrollback_and_ai_but_keeps_shell_and_recall() {
     t.line = "clear && pwd".into();
     t.execute(&tx);
     assert!(matches!(rx.try_recv(), Ok(Request::Data(bytes)) if bytes == b"clear && pwd\r"));
+}
+
+#[test]
+fn clear_with_delayed_echo_and_partial_erases() {
+    for (prompt, cmd, erase) in [
+        ("dev@box:~$ ", "clear", "\x1b[3J"),
+        ("dev@box:~$ ", "clear", "\x1b[J"),
+        ("PS C:\\demo> ", "Clear-Host", ""),
+        ("C:\\demo>", "cls", "\x1b[2J"),
+        ("dev@box:~$ ", "clear", "\x1b[H\x1b[2J\x1b[3J"),
+    ] {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut t = Terminal::default();
+        t.output(format!("previous output\r\n\x1b[?2004h{prompt}").as_bytes());
+        t.line = cmd.into();
+        t.execute(&tx);
+        let response = format!("\x1b[?25l{cmd}\r\n{erase}\x1b[?25h\x1b[32m{prompt}\x1b[0m");
+        for byte in response.bytes() {
+            t.output(&[byte]);
+        }
+        assert_eq!(t.context(4096), prompt, "{cmd:?} / {erase:?}");
+        assert!(t.clear_echo.is_none());
+        assert_eq!(t.vt.screen().cursor_position().0, 0);
+        assert!(t.vt.screen().bracketed_paste() && !t.direct());
+        assert!(t.vt.screen().cell(0, 0).unwrap().fgcolor() == Color::Idx(2));
+        t.output(b"echo clear\r\nclear\r\n");
+        assert!(t.context(4096).contains("echo clear\nclear"));
+    }
+}
+
+#[test]
+fn failed_clear_keeps_real_output() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut t = Terminal::default();
+    t.output(b"dev@box:~$ ");
+    t.line = "clear".into();
+    t.execute(&tx);
+    t.output(b"clear\r\nclear: command not found\r\ndev@box:~$ ");
+    assert!(t.context(4096).contains("clear: command not found"));
 }
 
 #[test]

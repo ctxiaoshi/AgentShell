@@ -942,7 +942,24 @@ async fn context_menus_target_one_ssh_tab_even_when_the_host_is_shared() -> Resu
         click(app, target, PointerButton::Primary);
     };
     choose(&mut app, pos2(60., 124.), "在新标签页中打开");
+    let overlay = |out: &FullOutput| {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text.starts_with("正在连接 ") => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+    };
+    let connecting = draw(&mut app, vec![]);
+    let center = overlay(&connecting).expect("terminal connection overlay");
+    assert!(
+        (center.x - 777.).abs() < 40. && (center.y - 410.).abs() < 40.,
+        "{center:?}"
+    );
+    let viewport = app.sess.term.viewport;
     wait_ready(&mut app).await?;
+    assert!(overlay(&draw(&mut app, vec![])).is_none());
+    assert_eq!(viewport, app.sess.term.viewport);
     let first = app.sess.conn.as_ref().unwrap().send.clone();
     app.sess.term.line = "original draft".into();
     app.sess.term.answer("question", "original reply");

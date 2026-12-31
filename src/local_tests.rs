@@ -87,6 +87,22 @@ async fn local_interactive_session() -> anyhow::Result<()> {
     assert!(app.sess.term.context(4096).contains(expected));
     app.close_tab(new);
     assert!(app.background.is_empty());
+    if cfg!(windows) && shell != "CMD" {
+        for clear in ["clear", "cls", "Clear-Host"] {
+            app.sess.term.line = clear.into();
+            app.action(Action::Submit(Route::Shell));
+            wait(&mut app, |s| !s.term.direct()).await;
+            let result = app.sess.term.context(8192);
+            assert_eq!(result.lines().count(), 1, "{result:?}");
+            assert!(!result.contains(clear), "{result:?}");
+            app.sess.term.line = "Write-Output ('after-' + 'clear')".into();
+            app.action(Action::Submit(Route::Shell));
+            wait(&mut app, |s| {
+                !s.term.direct() && s.term.context(4096).contains("after-clear")
+            })
+            .await;
+        }
+    }
     app.sess.term.line = "exit".into();
     app.action(Action::Submit(Route::Shell));
     wait(&mut app, |s| s.conn.is_none()).await;
