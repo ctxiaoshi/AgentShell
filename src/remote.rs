@@ -468,6 +468,117 @@ pub(super) async fn chat(
 }
 
 #[tokio::test]
+async fn attachment_picker_routes_keys_before_the_terminal() -> Result<()> {
+    use eframe::egui::{Context, Event as Input, Key, Modifiers, Pos2, RawInput, Rect, vec2};
+    let dir = tempfile::tempdir()?;
+    let mut app = crate::App::new(dir.path().join("test.json"));
+    let (send, mut requests) = mpsc::unbounded_channel();
+    let (events, rx) = mpsc::channel(8);
+    app.sess.conn = Some(Connection {
+        send,
+        events: rx,
+        task: tokio::spawn(async {}),
+    });
+    app.sess.local = Some("PowerShell 7".into());
+    app.sess.ready = true;
+    app.sess.term.output(b"PS C:\\demo> ");
+    let ctx = Context::default();
+    let frame = |app: &mut crate::App, events| {
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1150., 760.))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.panels(ui),
+        );
+        output.textures_delta.clear();
+    };
+    let key = |key, modifiers| {
+        vec![Input::Key {
+            key,
+            modifiers,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+        }]
+    };
+    let press = |k| key(k, Modifiers::NONE);
+    let listing = || files::Listing {
+        path: "C:/demo".into(),
+        entries: ["folder", "link", "file one.txt", "last.txt"]
+            .map(|name| files::Entry {
+                name: name.into(),
+                dir: name == "folder",
+                link: name == "link",
+                size: 10,
+            })
+            .into(),
+    };
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![Input::Text("分析 @".into())]);
+    assert!(app.sess.term.picking && app.sess.working);
+    frame(&mut app, press(Key::Enter));
+    assert!(app.sess.term.picking && app.sess.dialog.is_none());
+    events
+        .send(Event::Files(Change::Listed(listing(), true)))
+        .await
+        .unwrap();
+    app.pump();
+    frame(&mut app, press(Key::ArrowUp));
+    frame(&mut app, press(Key::ArrowDown));
+    frame(&mut app, press(Key::Enter));
+    assert!(app.sess.working);
+    events
+        .send(Event::Files(Change::Listed(
+            files::Listing {
+                path: "C:/demo/folder".into(),
+                entries: vec![],
+            },
+            true,
+        )))
+        .await
+        .unwrap();
+    app.pump();
+    frame(&mut app, press(Key::ArrowUp));
+    frame(&mut app, press(Key::Enter));
+    assert!(app.sess.term.picking && app.sess.term.refs.is_empty());
+    frame(&mut app, key(Key::ArrowUp, Modifiers::ALT));
+    assert!(app.sess.working);
+    events
+        .send(Event::Files(Change::Listed(listing(), true)))
+        .await
+        .unwrap();
+    app.pump();
+    frame(&mut app, press(Key::ArrowDown));
+    frame(&mut app, press(Key::ArrowDown));
+    frame(&mut app, press(Key::Enter));
+    assert_eq!(app.sess.term.refs, ["C:/demo/file one.txt"]);
+    assert!(!app.sess.term.picking);
+    app.sess.files = Some(listing());
+    frame(&mut app, vec![Input::Text("和 @".into())]);
+    frame(&mut app, key(Key::Enter, Modifiers::CTRL));
+    assert_eq!(
+        app.sess.term.line,
+        "分析 @C:/demo/file one.txt 和 @C:/demo "
+    );
+    frame(&mut app, vec![Input::Text("@".into())]);
+    frame(&mut app, press(Key::Escape));
+    assert!(!app.sess.term.picking && app.sess.dialog.is_none());
+    assert_eq!(app.sess.term.refs.len(), 2);
+    let mut dirs = vec![];
+    while let Ok(request) = requests.try_recv() {
+        match request {
+            Request::Files(Job::List(p, true)) => dirs.push(p),
+            Request::Ask { .. } | Request::Data(_) => panic!("unexpected command or AI request"),
+            _ => {}
+        }
+    }
+    assert_eq!(dirs, [".", "C:/demo/folder", "C:/demo"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn enter_sends_question_once_without_review() -> Result<()> {
     use crate::{Action, App, Route};
     let dir = tempfile::tempdir()?;

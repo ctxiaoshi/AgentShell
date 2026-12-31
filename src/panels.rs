@@ -38,17 +38,33 @@ fn add_host() -> Dialog {
     h.port = 22;
     host::form(None, h)
 }
-fn file_row(ui: &mut Ui, e: &Entry, pick: bool, allow_download: bool) -> (bool, bool) {
+enum FileRow {
+    Browse { download: bool },
+    Pick { selected: bool },
+}
+fn file_row(ui: &mut Ui, e: &Entry, mode: FileRow) -> (Response, bool) {
     let (glyph, color) = icon(e);
     let (area, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
     let pen = ui.painter();
-    if response.hovered() {
+    let allow_download = matches!(mode, FileRow::Browse { download: true });
+    if matches!(mode, FileRow::Pick { selected: true }) {
+        pen.rect_filled(area, 4., SELECTED);
+        pen.rect_filled(
+            Rect::from_min_size(area.min, vec2(2., area.height())),
+            1.,
+            ACCENT,
+        );
+    } else if response.hovered() {
         pen.rect_filled(area, 4., BORDER);
     }
     let y = area.center().y;
     icons::draw(pen, glyph, pos2(area.left() + 13., y), 16., color);
     let tail = if e.dir {
-        if pick { "进入".into() } else { "›".into() }
+        if matches!(mode, FileRow::Pick { .. }) {
+            "进入".into()
+        } else {
+            "›".into()
+        }
     } else {
         size(e.size)
     };
@@ -85,7 +101,93 @@ fn file_row(ui: &mut Ui, e: &Entry, pick: bool, allow_download: bool) -> (bool, 
     } else {
         false
     };
-    (response.on_hover_text(&e.name).clicked(), extra)
+    (response.on_hover_text(&e.name), extra)
+}
+
+pub(super) struct AttachmentPicker {
+    listing: Listing,
+    selected: Option<usize>,
+    reveal: bool,
+}
+impl From<Listing> for AttachmentPicker {
+    fn from(mut listing: Listing) -> Self {
+        listing.entries.retain(|e| !e.link);
+        Self {
+            listing,
+            selected: None,
+            reveal: false,
+        }
+    }
+}
+impl Session {
+    fn close_picker(&mut self) {
+        self.term.picking = false;
+        self.term.focus = true;
+        self.picker = None;
+    }
+
+    fn attach_path(&mut self, path: String) {
+        self.close_picker();
+        let t = &mut self.term;
+        if t.line.as_bytes().get(t.mention) != Some(&b'@') {
+            return;
+        }
+        t.line
+            .replace_range(t.mention..t.mention + 1, &format!("@{path} "));
+        t.cursor_target = Some(t.line[..t.mention].chars().count() + path.chars().count() + 2);
+        if !t.refs.contains(&path) {
+            t.refs.push(path);
+        }
+    }
+
+    // Run before the shell TextEdit so navigation never moves its caret or submits a draft.
+    fn picker_keys(&mut self, ctx: &Context) {
+        if !self.term.picker_accepts_keys() {
+            return;
+        }
+        let key = |mods, k| ctx.input_mut(|i| i.consume_key(mods, k));
+        let cancel = key(Modifiers::NONE, Key::Escape);
+        let parent_dir = key(Modifiers::ALT, Key::ArrowUp);
+        let up = key(Modifiers::NONE, Key::ArrowUp);
+        let down = key(Modifiers::NONE, Key::ArrowDown);
+        let directory = key(Modifiers::CTRL, Key::Enter);
+        let enter = key(Modifiers::NONE, Key::Enter);
+        if cancel {
+            self.close_picker();
+            return;
+        }
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        if self.working {
+            return;
+        }
+        let l = &picker.listing;
+        let n = l.entries.len();
+        if n > 0 && (up || down) {
+            picker.selected = Some(if up {
+                (picker.selected.unwrap_or(0) + n - 1) % n
+            } else {
+                picker.selected.map_or(0, |i| (i + 1) % n)
+            });
+            picker.reveal = true;
+        }
+        if parent_dir {
+            let path = parent(&l.path);
+            self.job(Job::List(path, true));
+        } else if directory {
+            let path = l.path.clone();
+            self.attach_path(path);
+        } else if enter && let Some(index) = picker.selected {
+            let e = &l.entries[index];
+            let path = join(&l.path, &e.name);
+            if e.dir {
+                self.job(Job::List(path, true));
+            } else {
+                self.attach_path(path);
+            }
+        }
+    }
 }
 fn frame() -> Frame {
     Frame::new()
@@ -620,7 +722,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 1.;
                     for e in &l.entries {
                         let path = join(cwd, &e.name);
-                        let (open, download) = file_row(ui, e, false, !local);
+                        let (row, download) = file_row(ui, e, FileRow::Browse { download: !local });
                         if download {
                             if let Some(local) = rfd::FileDialog::new()
                                 .set_file_name(e.name.replace(['\\', '/', ':'], "_"))
@@ -628,7 +730,7 @@ impl App {
                             {
                                 job = Some(Job::Download(path, local))
                             }
-                        } else if open {
+                        } else if row.clicked() {
                             job = Some(if e.dir {
                                 Job::List(path, false)
                             } else {
@@ -947,6 +1049,9 @@ impl App {
                 ui.memory_mut(|m| m.stop_text_input());
                 self.sess.term.focus = true;
             }
+            if active {
+                self.sess.picker_keys(ui.ctx());
+            }
             if let Some(c) = &self.sess.conn
                 && let Some(act) = ui
                     .push_id(("terminal", self.sess.tab), |ui| {
@@ -967,7 +1072,12 @@ impl App {
         }
     }
     fn picker(&mut self, ctx: &Context) {
-        let Some(l) = &self.sess.picker else { return };
+        let Some(picker) = &mut self.sess.picker else {
+            return;
+        };
+        let l = &picker.listing;
+        let reveal = std::mem::take(&mut picker.reveal);
+        let mut cancel = false;
         let mut add = None;
         let mut go = None;
         let mut pos = self.sess.term.anchor;
@@ -986,10 +1096,10 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(315.);
                         if dialogs::heading(ui, "folder", "引用文件或目录") {
-                            self.sess.term.picking = false;
+                            cancel = true;
                         }
                         ui.horizontal(|ui| {
-                            if tool(ui, "arrow-up", "上级目录") {
+                            if tool(ui, "arrow-up", "上级目录  Alt+↑") {
                                 go = Some(parent(&l.path));
                             }
                             ui.add(Label::new(RichText::new(&l.path).monospace()).truncate())
@@ -1000,42 +1110,45 @@ impl App {
                             .id_salt(&l.path)
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.;
-                                for e in &l.entries {
-                                    if !e.link && file_row(ui, e, true, false).0 {
+                                if l.entries.is_empty() {
+                                    ui.weak("此目录没有可选条目");
+                                }
+                                for (i, e) in l.entries.iter().enumerate() {
+                                    let selected = picker.selected == Some(i);
+                                    let (row, _) = file_row(ui, e, FileRow::Pick { selected });
+                                    if selected && reveal {
+                                        row.scroll_to_me(None);
+                                    }
+                                    if row.clicked() {
                                         let p = join(&l.path, &e.name);
                                         if e.dir { go = Some(p) } else { add = Some(p) }
                                     }
                                 }
                             });
                         ui.separator();
+                        ui.label(
+                            RichText::new("↑↓ 选择    Enter 打开或引用    Ctrl+Enter 引用此目录")
+                                .size(12.)
+                                .color(MUTED),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if primary(ui, "引用此目录") {
                                 add = Some(l.path.clone());
                             }
                             if ui.add_sized([76., 36.], Button::new("取消")).clicked() {
-                                self.sess.term.picking = false;
+                                cancel = true;
                             }
                         });
                     });
             });
-        if let Some(p) = go {
-            self.sess.job(Job::List(p, true));
-        }
-        if let Some(p) = add {
-            let t = &mut self.sess.term;
-            if t.line.as_bytes().get(t.mention) == Some(&b'@') {
-                t.line
-                    .replace_range(t.mention..t.mention + 1, &format!("@{p} "));
-                t.cursor_target = Some(t.line[..t.mention].chars().count() + p.chars().count() + 2);
-            } else {
-                t.picking = false;
-                return;
+        if cancel {
+            self.sess.close_picker();
+        } else if !self.sess.working {
+            if let Some(p) = go {
+                self.sess.job(Job::List(p, true));
+            } else if let Some(p) = add {
+                self.sess.attach_path(p);
             }
-            if !t.refs.contains(&p) {
-                t.refs.push(p)
-            }
-            t.picking = false;
-            t.focus = true;
         }
     }
 }

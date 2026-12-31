@@ -482,6 +482,9 @@ impl Terminal {
         self.vt.screen_mut().set_size(rows, cols);
         self.dirty = true;
     }
+    pub fn picker_accepts_keys(&self) -> bool {
+        self.picking && !self.composing && !self.direct()
+    }
     pub fn dimensions(&self) -> (u16, u16) {
         self.vt.screen().size()
     }
@@ -1332,9 +1335,6 @@ impl Terminal {
                 let _ = tx.send(Request::Data(vec![3]));
                 return None;
             }
-            if self.picking && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.picking = false
-            }
         }
         let pos = if rect.right() - pos.x < 90. {
             point((r + 1).min(rows - 1), 0)
@@ -1445,8 +1445,7 @@ impl Terminal {
                 );
             }
         }
-        if focused && !self.composing && ui.input(|i| i.key_pressed(Key::Enter)) {
-            self.picking = false;
+        if focused && !self.composing && !self.picking && ui.input(|i| i.key_pressed(Key::Enter)) {
             self.paths.reset();
             self.focus = true;
             let route = if !self.refs.is_empty() {

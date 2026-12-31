@@ -140,7 +140,7 @@ struct Session {
     term: Terminal,
     stats: Option<Stats>,
     files: Option<Listing>,
-    picker: Option<Listing>,
+    picker: Option<panels::AttachmentPicker>,
     path: String,
     editing_path: bool,
     address: completion::Completer,
@@ -287,6 +287,9 @@ impl Session {
                 }
                 Message::Error(msg) => {
                     self.working = false;
+                    if self.picker.is_none() {
+                        self.term.picking = false;
+                    }
                     self.notice = msg;
                 }
                 Message::Answer(a) => {
@@ -303,7 +306,7 @@ impl Session {
                 Message::Files(event) => {
                     self.working = false;
                     match event {
-                        Change::Listed(l, true) => self.picker = Some(l),
+                        Change::Listed(l, true) => self.picker = Some(l.into()),
                         Change::Listed(l, false) => {
                             self.path = l.path.clone();
                             self.address.reset();
@@ -524,11 +527,18 @@ impl App {
         match act {
             Action::Pick => {
                 if let Some(l) = &self.sess.files {
-                    self.sess.picker = Some(Listing {
-                        path: l.path.clone(),
-                        entries: l.entries.clone(),
-                    });
+                    self.sess.picker = Some(
+                        Listing {
+                            path: l.path.clone(),
+                            entries: l.entries.clone(),
+                        }
+                        .into(),
+                    );
+                } else if self.sess.working {
+                    self.sess.term.picking = false;
+                    self.sess.notice = "请等待当前文件操作完成".into();
                 } else {
+                    self.sess.picker = None;
                     self.sess.job(Job::List(".".into(), true));
                 }
             }
