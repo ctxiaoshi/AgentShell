@@ -94,8 +94,100 @@ fn frame() -> Frame {
 }
 enum TabAction {
     Connect(usize),
-    Select(usize),
-    Close(usize),
+    Open(usize),
+    Select(u64),
+    Reconnect(u64),
+    Disconnect(u64),
+    Close(u64),
+}
+
+fn context_menu(r: &Response, contents: impl FnOnce(&mut Ui)) {
+    Popup::context_menu(r)
+        .frame(
+            Frame::popup(&r.ctx.global_style())
+                .fill(Color32::from_rgb(36, 38, 43))
+                .stroke(Stroke::new(1., Color32::from_rgb(66, 69, 77)))
+                .corner_radius(9.)
+                .inner_margin(5),
+        )
+        .show(|ui| {
+            ui.set_width(178.);
+            ui.spacing_mut().item_spacing.y = 2.;
+            contents(ui);
+        });
+}
+
+fn menu_item(ui: &mut Ui, icon: &str, label: &str, enabled: bool) -> bool {
+    let (rect, r) = ui.allocate_exact_size(
+        vec2(ui.available_width(), 32.),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    let danger = matches!(icon, "trash" | "x");
+    let hover = enabled && (r.hovered() || r.has_focus());
+    let p = ui.painter();
+    if hover {
+        p.rect_filled(
+            rect,
+            5.,
+            if danger {
+                Color32::from_rgb(76, 46, 51)
+            } else {
+                SELECTED
+            },
+        );
+    }
+    let color = if !enabled {
+        Color32::from_rgb(116, 120, 131)
+    } else if danger {
+        Color32::from_rgb(255, 151, 151)
+    } else {
+        INK
+    };
+    icons::draw(
+        p,
+        icon,
+        rect.left_center() + vec2(18., 0.),
+        16.,
+        if !enabled || danger {
+            color
+        } else if hover {
+            ACCENT
+        } else {
+            MUTED
+        },
+    );
+    p.text(
+        rect.left_center() + vec2(37., 0.),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(14.),
+        color,
+    );
+    if !enabled {
+        if matches!(icon, "settings" | "trash") {
+            r.on_hover_text("请先断开该主机的所有连接");
+        }
+        return false;
+    }
+    if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        ui.close();
+        return true;
+    }
+    false
+}
+
+fn menu_divider(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.), Sense::hover());
+    ui.painter().hline(
+        r.shrink2(vec2(6., 0.)).x_range(),
+        r.center().y,
+        Stroke::new(1., BORDER),
+    );
 }
 
 impl Session {
@@ -217,7 +309,15 @@ impl App {
             self.search_active = false;
             match action {
                 TabAction::Connect(i) => self.connect(i),
+                TabAction::Open(i) => self.open_tab(i),
                 TabAction::Select(i) => self.select(i),
+                TabAction::Reconnect(i) => self.reconnect(i),
+                TabAction::Disconnect(i) => {
+                    if let Some(s) = self.session_mut(i) {
+                        s.disconnected();
+                        s.notice.clear();
+                    }
+                }
                 TabAction::Close(i) => self.sess.dialog = Some(Dialog::CloseTab(i)),
             }
             ui.ctx().request_repaint();
@@ -255,10 +355,14 @@ impl App {
             .paste_on_right_click()
             .has_focus();
         ui.add_space(3.);
-        let states: std::collections::HashMap<_, _> = self
-            .sessions()
-            .filter_map(|s| Some((s.host?, (s.conn.is_some(), s.ready))))
-            .collect();
+        let mut states = std::collections::HashMap::new();
+        for s in self.sessions() {
+            if let Some(host) = s.host {
+                let state = states.entry(host).or_insert((false, false));
+                state.0 |= s.conn.is_some();
+                state.1 |= s.ready;
+            }
+        }
         let hosts = &self.vault.as_ref().unwrap().config.hosts;
         ScrollArea::vertical().show(ui, |ui| {
             for (idx, h) in hosts.iter().enumerate() {
@@ -301,20 +405,39 @@ impl App {
                     FontId::proportional(12.),
                     MUTED,
                 );
-                if r.clicked() && (!selected || !connected) {
+                if r.clicked() && (!selected || self.sess.conn.is_none()) {
                     *tab_action = Some(TabAction::Connect(idx));
                 }
-                r.on_hover_text("单击连接 · 右键管理").context_menu(|ui| {
-                    if ui.add_enabled(!connected, Button::new("编辑")).clicked() {
-                        self.sess.dialog = Some(host::form(Some(idx), h.clone()));
-                        ui.close();
+                context_menu(&r, |ui| {
+                    if menu_item(
+                        ui,
+                        "terminal",
+                        if connected {
+                            "切换到终端"
+                        } else {
+                            "连接主机"
+                        },
+                        true,
+                    ) {
+                        *tab_action = Some(TabAction::Connect(idx));
                     }
-                    if ui.add_enabled(!connected, Button::new("删除")).clicked() {
+                    if menu_item(ui, "plus", "在新标签页中打开", true) {
+                        *tab_action = Some(TabAction::Open(idx));
+                    }
+                    menu_divider(ui);
+                    if menu_item(ui, "copy", "复制主机地址", true) {
+                        ui.ctx().copy_text(h.addr.clone());
+                    }
+                    if menu_item(ui, "settings", "编辑主机", !connected) {
+                        self.sess.dialog = Some(host::form(Some(idx), h.clone()));
+                    }
+                    menu_divider(ui);
+                    if menu_item(ui, "trash", "删除主机", !connected) {
                         self.sess.notice.clear();
                         self.sess.dialog = Some(Dialog::Delete(idx));
-                        ui.close();
                     }
                 });
+                r.on_hover_text("单击连接 · 右键管理");
             }
             if hosts.is_empty() {
                 ui.add_space(9.);
@@ -585,13 +708,25 @@ impl App {
             }
             let (state, color) = session.status();
             p.circle_filled(rect.left_center() + vec2(13., 0.), 3.5, color);
+            // Keep the instance number visible even when the host name is elided.
+            let mut name_width = body.width() - 24.;
+            if session.instance > 1 {
+                let number = p.text(
+                    body.right_center() - vec2(2., 0.),
+                    Align2::RIGHT_CENTER,
+                    format!("#{}", session.instance),
+                    FontId::monospace(12.),
+                    if selected { ACCENT } else { MUTED },
+                );
+                name_width -= number.width() + 7.;
+            }
             let mut job = text::LayoutJob::simple_singleline(
                 h.name.clone(),
                 FontId::proportional(14.),
                 if selected { INK } else { MUTED },
             );
             job.wrap.max_rows = 1;
-            job.wrap.max_width = (body.width() - 24.).max(1.);
+            job.wrap.max_width = name_width.max(1.);
             let label = ui.fonts_mut(|f| f.layout_job(job));
             p.galley(
                 body.left_center() + vec2(23., -label.size().y / 2.),
@@ -606,13 +741,32 @@ impl App {
                 if close.hovered() { INK } else { MUTED },
             );
             if close.clicked() || tab.middle_clicked() {
-                *action = Some(TabAction::Close(host));
+                *action = Some(TabAction::Close(session.tab));
             } else if tab.clicked() && !selected {
-                *action = Some(TabAction::Select(host));
+                *action = Some(TabAction::Select(session.tab));
             }
+            context_menu(&tab.clone().union(close.clone()), |ui| {
+                if menu_item(ui, "copy", "复制标签页", true) {
+                    *action = Some(TabAction::Open(host));
+                }
+                if menu_item(ui, "rotate-cw", "重新连接", true) {
+                    *action = Some(TabAction::Reconnect(session.tab));
+                }
+                if menu_item(ui, "unplug", "断开连接", session.conn.is_some()) {
+                    *action = Some(TabAction::Disconnect(session.tab));
+                }
+                menu_divider(ui);
+                if menu_item(ui, "x", "关闭标签页", true) {
+                    *action = Some(TabAction::Close(session.tab));
+                }
+            });
             tab.on_hover_text(format!(
                 "{}  ·  {}\n{}@{}:{}",
-                h.name, state, h.user, h.addr, h.port
+                session.title(h),
+                state,
+                h.user,
+                h.addr,
+                h.port
             ));
             close.on_hover_text("关闭标签");
         }
@@ -626,7 +780,7 @@ impl App {
                                 session.tab == self.sess.tab,
                                 format!(
                                     "{}  ·  {}@{}  ·  {}",
-                                    h.name,
+                                    session.title(h),
                                     h.user,
                                     h.addr,
                                     session.status().0
@@ -634,7 +788,7 @@ impl App {
                             )
                             .clicked()
                         {
-                            *action = Some(TabAction::Select(host));
+                            *action = Some(TabAction::Select(session.tab));
                             ui.close();
                         }
                     }
@@ -645,7 +799,6 @@ impl App {
         }
     }
     fn shell(&mut self, ui: &mut Ui, tab_action: &mut Option<TabAction>) {
-        let mut disconnect = false;
         let mut lock = false;
         let wrap_tabs = self.sess.host.is_some()
             && ui.available_width()
@@ -673,7 +826,7 @@ impl App {
                 lock = header_tool(ui, "lock", "锁定  Ctrl+Shift+L");
                 self.file_toggle(ui, compact);
                 ui.separator();
-                if let Some(idx) = self.sess.host {
+                if self.sess.host.is_some() {
                     if !self.sess.ready && self.sess.conn.is_none() {
                         let reconnect = if compact {
                             header_tool(ui, "rotate-cw", "重新连接")
@@ -681,10 +834,10 @@ impl App {
                             ui.button("重新连接").clicked()
                         };
                         if reconnect {
-                            self.connect(idx);
+                            *tab_action = Some(TabAction::Reconnect(self.sess.tab));
                         }
-                    } else {
-                        disconnect = header_tool(ui, "unplug", "断开连接");
+                    } else if header_tool(ui, "unplug", "断开连接") {
+                        *tab_action = Some(TabAction::Disconnect(self.sess.tab));
                     }
                     if header_tool(ui, "trash", "清屏并清除终端上下文") {
                         self.sess.term.clear()
@@ -728,11 +881,6 @@ impl App {
             ui.horizontal(|ui| self.tabs(ui, tab_action));
         }
         ui.separator();
-        if disconnect {
-            self.sess.disconnected();
-            self.sess.notice.clear();
-            return;
-        }
         if self.sess.ready {
             let right = ui.rect_contains_pointer(ui.available_rect_before_wrap())
                 && ui.input(|i| i.pointer.secondary_pressed());

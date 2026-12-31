@@ -121,11 +121,12 @@ enum Dialog {
     Trust(String, oneshot::Sender<bool>),
     Document(Document),
     Folder(String),
-    CloseTab(usize),
+    CloseTab(u64),
 }
 #[derive(Default)]
 struct Session {
     tab: u64,
+    instance: usize,
     files_open: bool,
     open_requested: Option<Instant>,
     dialog: Option<Dialog>,
@@ -147,6 +148,21 @@ struct Session {
     working: bool,
 }
 impl Session {
+    fn title(&self, host: &Host) -> String {
+        if self.instance > 1 {
+            format!("{} #{}", host.name, self.instance)
+        } else {
+            host.name.clone()
+        }
+    }
+    fn reconnect(&mut self, host: Host) {
+        if self.conn.is_some() {
+            self.disconnected();
+        }
+        self.conn = Some(Connection::new(host));
+        self.notice.clear();
+        self.term.focus = true;
+    }
     fn disconnected(&mut self) {
         self.term.disconnected();
         let dialog = match self.dialog.take() {
@@ -155,6 +171,7 @@ impl Session {
         };
         *self = Session {
             tab: self.tab,
+            instance: self.instance,
             host: self.host,
             term: std::mem::take(&mut self.term),
             files_open: self.files_open,
@@ -356,39 +373,64 @@ impl App {
     fn sessions(&self) -> impl Iterator<Item = &Session> {
         std::iter::once(&self.sess).chain(&self.background)
     }
-    fn session(&self, host: usize) -> Option<&Session> {
-        self.sessions().find(|s| s.host == Some(host))
+    fn session(&self, tab: u64) -> Option<&Session> {
+        self.sessions().find(|s| s.tab == tab)
     }
-    fn select(&mut self, host: usize) {
-        if let Some(index) = self.background.iter().position(|s| s.host == Some(host)) {
+    fn session_mut(&mut self, tab: u64) -> Option<&mut Session> {
+        std::iter::once(&mut self.sess)
+            .chain(&mut self.background)
+            .find(|s| s.tab == tab)
+    }
+    fn select(&mut self, tab: u64) {
+        if let Some(index) = self.background.iter().position(|s| s.tab == tab) {
             std::mem::swap(&mut self.sess, &mut self.background[index]);
             self.sess.term.focus = true;
         }
     }
     fn connect(&mut self, id: usize) {
-        self.select(id);
-        if self.sess.host != Some(id) {
-            self.next_tab += 1;
-            let fresh = Session {
-                tab: self.next_tab,
-                host: Some(id),
-                files_open: self.sess.host.is_none() && self.sess.files_open,
-                ..Default::default()
-            };
-            let old = std::mem::replace(&mut self.sess, fresh);
-            if old.host.is_some() {
-                self.background.push(old);
-            }
-        }
+        let tab = self
+            .sessions()
+            .filter(|s| s.host == Some(id))
+            .max_by_key(|s| (s.ready, s.conn.is_some(), s.tab == self.sess.tab, s.tab))
+            .map(|s| s.tab);
+        let Some(tab) = tab else {
+            return self.open_tab(id);
+        };
+        self.select(tab);
         if self.sess.conn.is_none() {
-            let h = self.vault.as_ref().unwrap().config.hosts[id].clone();
-            self.sess.conn = Some(Connection::new(h));
-            self.sess.notice.clear();
-            self.sess.term.focus = true;
+            self.reconnect(tab);
         }
     }
-    fn close_tab(&mut self, host: usize) {
-        if self.sess.host == Some(host) {
+    fn open_tab(&mut self, id: usize) {
+        let instance = self
+            .sessions()
+            .filter(|s| s.host == Some(id))
+            .map(|s| s.instance)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.next_tab += 1;
+        let fresh = Session {
+            tab: self.next_tab,
+            instance,
+            host: Some(id),
+            files_open: self.sess.host.is_none() && self.sess.files_open,
+            ..Default::default()
+        };
+        let old = std::mem::replace(&mut self.sess, fresh);
+        if old.host.is_some() {
+            self.background.push(old);
+        }
+        self.reconnect(self.sess.tab);
+    }
+    fn reconnect(&mut self, tab: u64) {
+        if let Some(id) = self.session(tab).and_then(|s| s.host) {
+            let host = self.vault.as_ref().unwrap().config.hosts[id].clone();
+            self.session_mut(tab).unwrap().reconnect(host);
+        }
+    }
+    fn close_tab(&mut self, tab: u64) {
+        if self.sess.tab == tab {
             // Select the adjacent tab in opening order, preferring the one on the right.
             let current = self.sess.tab;
             let next = self
@@ -402,11 +444,17 @@ impl App {
                 .unwrap_or_default();
             self.sess.term.focus = true;
         } else {
-            self.background.retain(|s| s.host != Some(host));
+            self.background.retain(|s| s.tab != tab);
+        }
+    }
+    fn close_host_tabs(&mut self, host: usize) {
+        self.background.retain(|s| s.host != Some(host));
+        if self.sess.host == Some(host) {
+            self.close_tab(self.sess.tab);
         }
     }
     fn host_removed(&mut self, index: usize) {
-        self.close_tab(index);
+        self.close_host_tabs(index);
         for s in std::iter::once(&mut self.sess).chain(&mut self.background) {
             if let Some(host) = &mut s.host
                 && *host > index

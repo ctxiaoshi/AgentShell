@@ -595,7 +595,7 @@ async fn ai_messages_and_commands_return_to_their_own_tab() -> Result<()> {
     app.sess = a;
     app.background.push(b);
     for (i, name, other, rx) in [(0, "alpha", "beta", &mut ra), (1, "beta", "alpha", &mut rb)] {
-        app.select(i);
+        app.select(i + 1);
         app.sess
             .term
             .output(format!("log-{name}\r\ndev@box:~$ ").as_bytes());
@@ -637,7 +637,7 @@ async fn ai_messages_and_commands_return_to_their_own_tab() -> Result<()> {
     app.pump();
     assert!(app.background[0].term.awaiting() && !app.sess.term.awaiting());
     assert!(ra.try_recv().is_err() && rb.try_recv().is_err());
-    app.select(0);
+    app.select(1);
     app.sess
         .term
         .decide(&app.sess.conn.as_ref().unwrap().send, true);
@@ -665,7 +665,7 @@ async fn ai_messages_and_commands_return_to_their_own_tab() -> Result<()> {
     app.pump();
     assert!(matches!(rb.try_recv(), Ok(Request::Data(b)) if b==b"date\r"));
     assert!(ra.try_recv().is_err());
-    app.select(1);
+    app.select(2);
     app.sess.term.stop();
     ta.send(Event::End("lost alpha".into())).await.unwrap();
     app.pump();

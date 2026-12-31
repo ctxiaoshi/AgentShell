@@ -634,6 +634,14 @@ fn trust_only_after_explicit_click() -> Result<()> {
         Vault::load(&app.store, None)?.unwrap().config.hosts[0].pin,
         fp
     );
+    // Another handshake queued before this tab saved the fingerprint.
+    for (other, trusted) in [(fp, true), ("SHA256:different", false)] {
+        let (reply, mut result) = oneshot::channel();
+        app.sess.dialog = Some(Dialog::Trust(other.into(), reply));
+        draw_modal(&ctx, &mut app, vec![]);
+        assert_eq!(result.try_recv()?, trusted);
+        assert_eq!(app.vault.as_ref().unwrap().config.hosts[0].pin, fp);
+    }
     Ok(())
 }
 fn draw_modal(ctx: &Context, app: &mut App, events: Vec<Event>) -> FullOutput {
@@ -775,6 +783,146 @@ async fn model_retries_rejected_limits_and_preserves_long_answers() -> Result<()
 }
 
 #[tokio::test]
+async fn context_menus_target_one_ssh_tab_even_when_the_host_is_shared() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut app = App::new(temp.path().join("test.json"));
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let mut h = Host::default();
+    h.name = "a long host name that will not fit inside the tab".into();
+    h.addr = "127.0.0.1".into();
+    h.user = "tester".into();
+    h.password = "dummy".into();
+    h.port = tcp.local_addr()?.port();
+    h.pin = key
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    app.vault.as_mut().unwrap().config.hosts.push(h);
+    let config = Arc::new(server::Config {
+        keys: vec![key],
+        ..Default::default()
+    });
+    tokio::spawn(async move {
+        for _ in 0..3 {
+            let (socket, _) = tcp.accept().await.unwrap();
+            let config = config.clone();
+            tokio::spawn(async move {
+                let _ = server::run_stream(config, socket, Server::default())
+                    .await
+                    .unwrap()
+                    .await;
+            });
+        }
+    });
+    async fn wait_ready(app: &mut App) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !app.sessions().all(|s| s.ready) {
+                app.pump();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+    let ctx = Context::default();
+    theme(&ctx);
+    let draw = |app: &mut App, events| {
+        let mut out = ctx.run_ui(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1320., 820.))),
+                ..Default::default()
+            },
+            |ui| app.panels(ui),
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let click = |app: &mut App, pos, button| {
+        for pressed in [true, false] {
+            draw(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    let choose = |app: &mut App, pos, label: &str| {
+        for _ in 0..3 {
+            draw(app, vec![]);
+        }
+        click(app, pos, PointerButton::Secondary);
+        for _ in 0..3 {
+            draw(app, vec![]);
+        }
+        let menu = draw(app, vec![]);
+        let target = menu
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == label => Some(t.pos + vec2(7., 7.)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing menu item {label}"));
+        click(app, target, PointerButton::Primary);
+    };
+    choose(&mut app, pos2(60., 124.), "在新标签页中打开");
+    wait_ready(&mut app).await?;
+    let first = app.sess.conn.as_ref().unwrap().send.clone();
+    app.sess.term.line = "original draft".into();
+    app.sess.term.answer("question", "original reply");
+    let tab = pos2(285., 23.);
+    choose(&mut app, tab, "复制标签页");
+    assert_eq!(app.sess.tab, 2);
+    assert_eq!(app.sess.host, Some(0));
+    assert_eq!(app.sess.instance, 2);
+    assert!(
+        app.sess.term.line.is_empty() && !app.sess.term.context(2048).contains("original reply")
+    );
+    wait_ready(&mut app).await?;
+    let second = app.sess.conn.as_ref().unwrap().send.clone();
+    assert!(!first.same_channel(&second) && !first.is_closed());
+    let frame = draw(&mut app, vec![]);
+    assert!(
+        frame
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == "#2"))
+    );
+    click(&mut app, tab, PointerButton::Primary);
+    assert_eq!(app.sess.tab, 1);
+    click(&mut app, pos2(443., 23.), PointerButton::Primary);
+    assert_eq!(app.sess.tab, 2);
+    choose(&mut app, tab, "重新连接");
+    assert_eq!(app.sess.tab, 2);
+    wait_ready(&mut app).await?;
+    let original = app.session_mut(1).unwrap();
+    assert!(original.term.context(4096).contains("original reply"));
+    assert_eq!(original.term.line, "original draft");
+    assert!(!first.same_channel(&original.conn.as_ref().unwrap().send));
+    assert!(second.same_channel(&app.sess.conn.as_ref().unwrap().send));
+    choose(&mut app, tab, "断开连接");
+    assert!(app.session(1).unwrap().conn.is_none() && app.sess.ready);
+    choose(&mut app, pos2(60., 124.), "删除主机");
+    assert!(app.sess.dialog.is_none());
+    app.connect(0);
+    assert_eq!(app.sess.tab, 2);
+    choose(&mut app, tab, "关闭标签页");
+    assert!(matches!(app.sess.dialog, Some(Dialog::CloseTab(1))));
+    click_modal(&ctx, &mut app, "关闭标签");
+    assert!(app.background.is_empty() && app.sess.tab == 2 && !second.is_closed());
+    Ok(())
+}
+
+#[tokio::test]
 async fn simultaneous_tabs_keep_ssh_and_sftp_isolated() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut app = App::new(temp.path().join("test.json"));
@@ -801,7 +949,7 @@ async fn simultaneous_tabs_keep_ssh_and_sftp_isolated() -> Result<()> {
     }
     app.connect(0);
     app.connect(1);
-    let first = app.session(0).unwrap().conn.as_ref().unwrap().send.clone();
+    let first = app.session(1).unwrap().conn.as_ref().unwrap().send.clone();
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             app.pump();
@@ -891,10 +1039,10 @@ async fn simultaneous_tabs_keep_ssh_and_sftp_isolated() -> Result<()> {
     assert_eq!(app.sess.term.line, "draft-alpha");
     assert!(!app.sess.term.context(2048).contains("output-beta"));
     click_tab(&mut app, 551.);
-    assert!(matches!(app.sess.dialog, Some(Dialog::CloseTab(1))));
+    assert!(matches!(app.sess.dialog, Some(Dialog::CloseTab(2))));
     click_modal(&ctx, &mut app, "关闭标签");
     assert!(app.background.is_empty() && app.sess.ready && !first.is_closed());
-    app.close_tab(0);
+    app.close_tab(1);
     assert!(app.sess.host.is_none());
     Ok(())
 }

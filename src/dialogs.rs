@@ -236,17 +236,24 @@ impl App {
                         ("删除主机", true)
                     }
                     Dialog::CloseTab(i) => {
+                        let session = self.session(*i).unwrap();
+                        let host = &hosts[session.host.unwrap()];
                         close |= heading(ui, "terminal", "关闭终端标签");
                         inset().show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            host_row(ui, &hosts[*i], "即将关闭", ACCENT);
+                            let caption = if session.instance > 1 {
+                                format!("即将关闭 #{}", session.instance)
+                            } else {
+                                "即将关闭".into()
+                            };
+                            host_row(ui, host, &caption, ACCENT);
                         });
                         note(
                             ui,
-                            "关闭后将断开此主机的连接，清除该标签的终端记录和 AI 上下文。",
+                            "将断开此标签的连接并清除其终端记录和 AI 上下文，其他标签不受影响。",
                             MUTED,
                         );
-                        if self.session(*i).is_some_and(|s| s.working || s.term.busy) {
+                        if session.working || session.term.busy {
                             note(ui, "当前文件操作或模型任务将中止。", WARN);
                         }
                         ("关闭标签", true)
@@ -353,6 +360,15 @@ impl App {
             return;
         };
         if reply.is_closed() {
+            return;
+        }
+        // A second tab may have started its handshake before the first was trusted.
+        if !host.pin.is_empty() {
+            let matches = host.pin == fingerprint;
+            if !matches {
+                self.sess.notice = "主机指纹与已保存的指纹不一致，已拒绝连接。".into();
+            }
+            let _ = reply.send(matches);
             return;
         }
         let id = Id::unique("confirm-ssh-fingerprint");

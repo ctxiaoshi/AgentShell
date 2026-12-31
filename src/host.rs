@@ -68,7 +68,7 @@ impl App {
         }
         vault.save(cfg, None)?;
         if reset {
-            self.close_tab(i);
+            self.close_host_tabs(i);
         }
         self.filter.clear();
         self.sess.notice.clear();
