@@ -36,6 +36,7 @@ pub enum Request {
     Stop,
 }
 pub enum Event {
+    LocalShell(String),
     Project(u64, crate::prompt::Project),
     Candidates(String, bool, Vec<files::Entry>),
     Usage(String, Option<Usage>),
@@ -62,10 +63,21 @@ impl Drop for Connection {
 }
 impl Connection {
     pub fn new(host: Host) -> Self {
+        Self::spawn(move |rx, tx| run(host, rx, tx))
+    }
+    pub fn local() -> Self {
+        Self::spawn(crate::local::run)
+    }
+    fn spawn<F>(
+        run: impl FnOnce(mpsc::UnboundedReceiver<Request>, Tx) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
         let (send, rx) = mpsc::unbounded_channel();
         let (tx, events) = mpsc::channel(128);
         let task = tokio::spawn(async move {
-            let msg = match run(host, rx, tx.clone()).await {
+            let msg = match run(rx, tx.clone()).await {
                 Ok(()) => "连接已关闭".into(),
                 Err(e) => format!("{e:#}"),
             };
@@ -413,6 +425,15 @@ async fn run_agent(
             .map_err(|_| anyhow::anyhow!("文件服务已关闭"))?;
         result.await??
     };
+    chat(tx, m, question, history, attachments).await
+}
+pub(super) async fn chat(
+    tx: &Tx,
+    m: Model,
+    question: String,
+    history: String,
+    attachments: String,
+) -> Result<String> {
     let (m, mut budget, mut prompt) = tokio::task::spawn_blocking(move || -> Result<_> {
         let budget = ai::Budget::new(&m)?;
         let prompt = budget.prepare(&question, &history, &attachments)?;

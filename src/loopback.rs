@@ -941,7 +941,7 @@ async fn context_menus_target_one_ssh_tab_even_when_the_host_is_shared() -> Resu
             .unwrap_or_else(|| panic!("missing menu item {label}"));
         click(app, target, PointerButton::Primary);
     };
-    choose(&mut app, pos2(60., 124.), "在新标签页中打开");
+    choose(&mut app, pos2(60., 164.), "在新标签页中打开");
     wait_ready(&mut app).await?;
     let first = app.sess.conn.as_ref().unwrap().send.clone();
     app.sess.term.line = "original draft".into();
@@ -978,7 +978,7 @@ async fn context_menus_target_one_ssh_tab_even_when_the_host_is_shared() -> Resu
     assert!(second.same_channel(&app.sess.conn.as_ref().unwrap().send));
     choose(&mut app, tab, "断开连接");
     assert!(app.session(1).unwrap().conn.is_none() && app.sess.ready);
-    choose(&mut app, pos2(60., 124.), "删除主机");
+    choose(&mut app, pos2(60., 164.), "删除主机");
     assert!(app.sess.dialog.is_none());
     app.connect(0);
     assert_eq!(app.sess.tab, 2);

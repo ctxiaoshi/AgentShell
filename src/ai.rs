@@ -217,7 +217,7 @@ impl Access {
         match self {
             Self::Manual => "逐条查看命令，点击「立即执行」后才会运行。",
             Self::Auto => "只读白名单内的命令自动运行，其余命令逐条确认。",
-            Self::Full => "可直接修改或删除文件，权限与当前 SSH 用户相同。",
+            Self::Full => "可直接修改或删除文件，权限与当前终端用户相同。",
         }
     }
     pub fn permits(self, cmd: &str) -> bool {

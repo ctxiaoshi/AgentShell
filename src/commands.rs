@@ -17,6 +17,7 @@ fi"#;
 #[derive(Default, Clone)]
 pub struct Commands {
     names: Option<HashSet<String>>,
+    windows: bool,
     pub mark_unknown: bool,
 }
 impl Commands {
@@ -33,10 +34,36 @@ impl Commands {
             .collect();
         Self {
             names: (!names.is_empty()).then_some(names),
+            windows: false,
             mark_unknown: false,
         }
     }
+    pub fn local(names: &str) -> Self {
+        let mut commands = Self::parse(names.as_bytes());
+        if cfg!(windows) {
+            commands.windows = true;
+            commands.names = commands
+                .names
+                .map(|names| names.into_iter().map(|n| n.to_ascii_lowercase()).collect());
+        }
+        commands
+    }
+    pub fn route(&self, line: &str) -> ai::Route {
+        let first = line.split_whitespace().next().unwrap_or_default();
+        if self.windows && !first.starts_with(['?', '？']) && self.known(first) {
+            ai::Route::Shell
+        } else {
+            ai::route(line)
+        }
+    }
     fn known(&self, word: &str) -> bool {
+        let lower;
+        let word = if self.windows {
+            lower = word.to_ascii_lowercase();
+            lower.as_str()
+        } else {
+            word
+        };
         BUILTINS.split_whitespace().any(|v| v == word)
             || self.names.as_ref().map_or_else(
                 || ai::COMMON.split_whitespace().any(|v| v == word),
@@ -50,7 +77,7 @@ impl Commands {
             )
             .unwrap()
         });
-        let question = ai::route(line) == ai::Route::Ask;
+        let question = self.route(line) == ai::Route::Ask;
         let mut command = true;
         for token in TOKENS.find_iter(line) {
             let word = token.as_str();

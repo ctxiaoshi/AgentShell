@@ -52,6 +52,9 @@ pub fn join(dir: &str, name: &str) -> String {
     format!("{}/{}", dir.trim_end_matches('/'), name)
 }
 pub fn parent(dir: &str) -> String {
+    if dir.as_bytes().get(1..3) == Some(b":/") && !dir[3..].contains('/') {
+        return dir[..3].into();
+    }
     dir.rsplit_once('/')
         .map(|x| x.0)
         .filter(|x| !x.is_empty())
@@ -76,6 +79,130 @@ pub fn size(n: u64) -> String {
         v /= 1024.;
     }
     unreachable!()
+}
+
+fn local_path(path: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(path);
+    if p.is_absolute() {
+        return Ok(p);
+    }
+    let home = dirs::home_dir().context("无法定位本地家目录")?;
+    Ok(match path {
+        "~" | "." | "" => home,
+        _ => home.join(path.strip_prefix("~/").unwrap_or(path)),
+    })
+}
+pub fn local_list(path: &str) -> Result<Listing> {
+    let folder = local_path(path)?;
+    let mut entries = Vec::new();
+    for item in std::fs::read_dir(&folder)? {
+        let item = item?;
+        let Ok(meta) = item.metadata() else { continue };
+        let Ok(name) = item.file_name().into_string() else {
+            continue;
+        };
+        entries.push(Entry {
+            name,
+            dir: meta.is_dir(),
+            link: meta.is_symlink(),
+            size: meta.len(),
+        });
+    }
+    entries.sort_by_cached_key(|e| (!e.dir, e.name.to_lowercase()));
+    let path = folder
+        .to_str()
+        .context("路径不是 UTF-8")?
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    Ok(Listing { path, entries })
+}
+fn local_bytes(path: &str, limit: u64) -> Result<Vec<u8>> {
+    let attr = std::fs::symlink_metadata(path)?;
+    ensure!(attr.is_file(), "请打开普通文件");
+    ensure!(attr.len() <= limit, "超过读取上限 {}", size(limit));
+    let mut data = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= limit, "文件过大");
+    Ok(data)
+}
+pub fn local_job(job: Job) -> Result<Change> {
+    match job {
+        Job::List(path, pick) => Ok(Change::Listed(local_list(&path)?, pick)),
+        Job::Mkdir(path) => {
+            std::fs::create_dir(path)?;
+            Ok(Change::Done("已创建文件夹".into()))
+        }
+        Job::Open(path) => {
+            let doc = if archive(&path) {
+                let (entries, truncated) = preview(&path, local_bytes(&path, 32 << 20)?)?;
+                Document::Archive {
+                    path,
+                    entries,
+                    truncated,
+                }
+            } else {
+                let editor = Editor::new(text(local_bytes(&path, TEXT_LIMIT)?)?);
+                Document::Text {
+                    path,
+                    editor,
+                    discard: false,
+                }
+            };
+            Ok(Change::Opened(doc))
+        }
+        Job::Save(path, old, body) => {
+            use std::io::Write;
+            ensure!(body.len() as u64 <= TEXT_LIMIT, "文本过大");
+            let p = std::path::Path::new(&path);
+            let permissions = p.metadata()?.permissions();
+            ensure!(!permissions.readonly(), "文件只读");
+            let mut tmp = tempfile::NamedTempFile::new_in(p.parent().context("无效路径")?)?;
+            tmp.write_all(body.as_bytes())?;
+            tmp.as_file().set_permissions(permissions)?;
+            tmp.as_file().sync_all()?;
+            ensure!(
+                local_bytes(&path, TEXT_LIMIT)? == old.as_bytes(),
+                "文件已变化，请重新打开"
+            );
+            tmp.persist(p)?;
+            Ok(Change::Saved)
+        }
+        Job::Upload(..) | Job::Download(..) => anyhow::bail!("请选择 SSH 标签传输文件"),
+    }
+}
+pub fn local_attachments(paths: Vec<String>) -> Result<String> {
+    let mut result = String::new();
+    let mut count = 0;
+    for path in paths {
+        ensure!(!std::path::Path::new(&path).is_symlink(), "请使用真实路径");
+        for entry in WalkDir::new(path)
+            .max_depth(3)
+            .into_iter()
+            .filter_entry(|e| {
+                let n = e.file_name().to_string_lossy();
+                e.depth() == 0
+                    || !(n.starts_with('.') || matches!(n.as_ref(), "target" | "node_modules"))
+            })
+        {
+            if count >= 60 {
+                result.push_str("\n[附件已截断]");
+                return Ok(result);
+            }
+            let entry = entry?;
+            count += 1;
+            let path = entry.path().to_str().context("路径不是 UTF-8")?;
+            if entry.file_type().is_dir() {
+                writeln!(result, "\n目录 {path}")?;
+            } else if entry.file_type().is_file() {
+                match local_bytes(path, 32768).and_then(text) {
+                    Ok(t) => writeln!(result, "\n文件 {path}\n{t}")?,
+                    Err(_) => writeln!(result, "\n已跳过 {path}（二进制、过大或不可读）")?,
+                }
+            }
+        }
+    }
+    Ok(result)
 }
 pub async fn list(s: &Sftp, path: &str) -> Result<Listing> {
     let path = match path {
@@ -368,6 +495,34 @@ pub async fn run(s: Option<&Sftp>, job: Job) -> Result<Change> {
             Ok(Change::Done("已创建文件夹".into()))
         }
     }
+}
+
+#[test]
+fn local_edit_and_conflict() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().to_str().unwrap();
+    let path = join(dir, "test file.txt");
+    std::fs::write(&path, "original")?;
+    assert_eq!(local_list(dir)?.entries[0].name, "test file.txt");
+    assert!(matches!(
+        local_job(Job::Open(path.clone()))?,
+        Change::Opened(Document::Text { .. })
+    ));
+    let save = || {
+        Job::Save(
+            path.clone(),
+            std::sync::Arc::new("original".into()),
+            "updated".into(),
+        )
+    };
+    assert!(matches!(local_job(save())?, Change::Saved));
+    assert!(local_attachments(vec![path.clone()])?.contains("updated"));
+    std::fs::write(&path, "external")?;
+    assert!(local_job(save()).is_err());
+    assert_eq!(std::fs::read_to_string(path)?, "external");
+    assert_eq!(parent("C:/"), "C:/");
+    assert_eq!(parent("C:/Windows"), "C:/");
+    Ok(())
 }
 
 #[test]

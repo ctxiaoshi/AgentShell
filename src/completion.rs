@@ -9,6 +9,8 @@ pub struct Query {
     replace: Range<usize>,
     folders: bool,
     terminal: bool,
+    windows: bool,
+    separator: char,
     quote: Option<char>,
 }
 
@@ -21,6 +23,19 @@ fn split(path: &str) -> (&str, &str) {
 }
 impl Query {
     pub fn address(path: &str, caret: usize) -> Option<Self> {
+        let windows = prompt::windows_path(path);
+        let separator = if windows && path.contains('\\') {
+            '\\'
+        } else {
+            '/'
+        };
+        let normalized;
+        let path = if windows {
+            normalized = path.replace('\\', "/");
+            normalized.as_str()
+        } else {
+            path
+        };
         let end = byte_pos(path, caret);
         let (dir, prefix) = split(&path[..end]);
         if end == 0 || path[end..].starts_with('/') {
@@ -36,10 +51,17 @@ impl Query {
             replace: dir.len()..path.len(),
             folders: true,
             terminal: false,
+            windows,
+            separator,
             quote: None,
         })
     }
     pub fn shell(line: &str, caret: usize, prompt: &str) -> Option<Self> {
+        let current = prompt::Prompt::parse(prompt);
+        let windows = current
+            .as_ref()
+            .is_some_and(|p| prompt::windows_path(&p.path));
+        let mut separator = if windows { '\\' } else { '/' };
         let end = byte_pos(line, caret);
         if line[end..].starts_with(|c: char| !c.is_whitespace() && !matches!(c, '\'' | '"')) {
             return None;
@@ -54,7 +76,7 @@ impl Query {
                 escaped = false;
                 continue;
             }
-            if c == '\\' && quote != Some('\'') {
+            if c == (if windows { '`' } else { '\\' }) && quote != Some('\'') {
                 escaped = true;
                 continue;
             }
@@ -77,10 +99,13 @@ impl Query {
                     continue;
                 }
             }
-            if c == '/' {
-                start = i + 1
+            if c == '/' || (windows && c == '\\') {
+                start = i + 1;
+                separator = c;
+                path.push('/');
+            } else {
+                path.push(c);
             }
-            path.push(c);
         }
         if escaped || path.is_empty() || path.starts_with(['@', '-', '$']) || path.contains("://") {
             return None;
@@ -88,7 +113,9 @@ impl Query {
         let cmd = line
             .split_whitespace()
             .find(|t| !matches!(*t, "sudo" | "command" | "env"))?;
-        let folders = matches!(cmd, "cd" | "pushd" | "rmdir");
+        let cmd_lower = cmd.to_ascii_lowercase();
+        let cmd = if windows { cmd_lower.as_str() } else { cmd };
+        let folders = matches!(cmd, "cd" | "pushd" | "rmdir" | "set-location" | "sl");
         let (parent, prefix) = split(&path);
         if parent.is_empty()
             && (start == 0
@@ -96,6 +123,12 @@ impl Query {
                     && !matches!(
                         cmd,
                         "ls" | "ll"
+                            | "dir"
+                            | "get-childitem"
+                            | "gci"
+                            | "get-content"
+                            | "type"
+                            | "get-item"
                             | "cat"
                             | "less"
                             | "head"
@@ -119,8 +152,13 @@ impl Query {
         {
             return None;
         }
-        let dir = if parent.starts_with('/') || parent.starts_with("~/") {
+        let dir = if parent.starts_with('/')
+            || parent.starts_with("~/")
+            || (windows && prompt::windows_path(parent))
+        {
             parent.to_string()
+        } else if let Some(cwd) = current.as_ref().and_then(|p| p.query_path()) {
+            files::join(&cwd.replace('\\', "/"), parent)
         } else {
             let cwd = prompt
                 .trim_end()
@@ -142,6 +180,8 @@ impl Query {
             replace: start..end,
             folders,
             terminal: true,
+            windows,
+            separator,
             quote,
         })
     }
@@ -150,6 +190,12 @@ impl Query {
         for c in e.name.chars() {
             match self.quote {
                 _ if !self.terminal => {}
+                Some('\'') if self.windows && c == '\'' => text.push('\''),
+                Some('"') if self.windows && matches!(c, '$' | '`' | '"') => text.push('`'),
+                None if self.windows && !(c.is_alphanumeric() || "_-.,:+/@%".contains(c)) => {
+                    text.push('`')
+                }
+                _ if self.windows => {}
                 Some('\'') if c == '\'' => {
                     text.push_str(r"'\''");
                     continue;
@@ -161,7 +207,7 @@ impl Query {
             text.push(c);
         }
         if e.dir {
-            text.push('/');
+            text.push(self.separator);
         }
         text
     }
@@ -220,7 +266,9 @@ impl Completer {
                 .enumerate()
                 .filter(|(_, e)| {
                     (!q.folders || e.dir)
-                        && e.name.starts_with(&q.prefix)
+                        && (e.name.starts_with(&q.prefix)
+                            || (q.windows
+                                && e.name.to_lowercase().starts_with(&q.prefix.to_lowercase())))
                         && (!e.name.starts_with('.') || q.prefix.starts_with('.'))
                         && (e.dir || e.name != q.prefix)
                         && !e.name.contains(char::is_control)
@@ -396,6 +444,28 @@ fn address_popup_grows_after_a_short_list() {
     assert!(long.height() >= 12. * 28., "{short:?} -> {long:?}");
     assert!(small.top() >= 80. && small.bottom() <= 280., "{small:?}");
     assert_eq!(draw(2, 700.).height(), short.height());
+}
+
+#[test]
+fn windows_paths_and_spaces() {
+    let prompt = r"PS C:\Users\dev> ";
+    let line = r"cd C:\Pro";
+    let q = Query::shell(line, line.chars().count(), prompt).unwrap();
+    assert!(q.folders && q.windows);
+    assert_eq!((&*q.dir, &*q.prefix), ("C:/", "Pro"));
+    let entry = Entry {
+        name: "Program Files".into(),
+        dir: true,
+        size: 0,
+        link: false,
+    };
+    assert_eq!(q.replacement(&entry), "Program\x60 Files\\");
+    let q = Query::address(r"C:\Pro", 6).unwrap();
+    assert_eq!(q.replacement(&entry), "Program Files\\");
+    let line = r"Set-Location .\Pro";
+    let q = Query::shell(line, line.chars().count(), prompt).unwrap();
+    assert_eq!(q.dir, "C:/Users/dev/./");
+    assert!(q.folders);
 }
 
 #[test]

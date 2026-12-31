@@ -7,6 +7,7 @@ mod editor;
 mod files;
 mod host;
 mod icons;
+mod local;
 mod markdown;
 mod mcp;
 mod panels;
@@ -134,6 +135,7 @@ struct Session {
     notice: String,
     conn: Option<Connection>,
     host: Option<usize>,
+    local: Option<String>,
     ready: bool,
     term: Terminal,
     stats: Option<Stats>,
@@ -149,18 +151,27 @@ struct Session {
     working: bool,
 }
 impl Session {
-    fn title(&self, host: &Host) -> String {
+    fn has_tab(&self) -> bool {
+        self.host.is_some() || self.local.is_some()
+    }
+    fn title(&self, hosts: &[Host]) -> String {
+        let name = self.host.map_or("本地终端", |i| hosts[i].name.as_str());
         if self.instance > 1 {
-            format!("{} #{}", host.name, self.instance)
+            format!("{name} #{}", self.instance)
         } else {
-            host.name.clone()
+            name.into()
         }
     }
-    fn reconnect(&mut self, host: Host) {
+    fn reconnect(&mut self, host: Option<Host>) {
         if self.conn.is_some() {
             self.disconnected();
         }
-        self.conn = Some(Connection::new(host));
+        self.conn = Some(if let Some(h) = host {
+            Connection::new(h)
+        } else {
+            self.local = Some("本地终端".into());
+            Connection::local()
+        });
         self.notice.clear();
         self.term.focus = true;
     }
@@ -174,6 +185,7 @@ impl Session {
             tab: self.tab,
             instance: self.instance,
             host: self.host,
+            local: self.local.take(),
             term: std::mem::take(&mut self.term),
             files_open: self.files_open,
             notice: std::mem::take(&mut self.notice),
@@ -235,6 +247,7 @@ impl Session {
             let Ok(msg) = c.events.try_recv() else { break };
             match msg {
                 Message::Trust(fp, reply) => self.waiting.push_back(Dialog::Trust(fp, reply)),
+                Message::LocalShell(name) => self.local = Some(name),
                 Message::Ready => {
                     self.ready = true;
                     let (r, c) = self.term.dimensions();
@@ -245,7 +258,14 @@ impl Session {
                 }
                 Message::Commands(names) => self.term.commands = names,
                 Message::Project(id, info) => self.term.decoration.receive(id, info),
-                Message::Output(b) => self.term.output(&b),
+                Message::Output(b) => {
+                    self.term.output(&b);
+                    if self.local.is_some()
+                        && let Some(reply) = self.term.cursor_report()
+                    {
+                        self.request(Request::Data(reply));
+                    }
+                }
                 Message::Stats(v) => self.stats = Some(v),
                 Message::Candidates(dir, terminal, entries) => {
                     let menu = if terminal {
@@ -288,8 +308,10 @@ impl Session {
                             self.path = l.path.clone();
                             self.address.reset();
                             self.usage = None;
-                            self.measuring = true;
-                            self.request(Request::Usage(l.path.clone()));
+                            self.measuring = self.local.is_none();
+                            if self.measuring {
+                                self.request(Request::Usage(l.path.clone()));
+                            }
                             self.files = Some(l)
                         }
                         Change::Opened(doc) => {
@@ -325,6 +347,7 @@ struct App {
     sess: Session,
     background: Vec<Session>,
     next_tab: u64,
+    started: bool,
     search_active: bool,
     last: Instant,
     draft: Host,
@@ -350,6 +373,7 @@ impl App {
             },
             background: vec![],
             next_tab: 0,
+            started: false,
             search_active: false,
             last: Instant::now(),
             draft: {
@@ -398,17 +422,25 @@ impl App {
             .max_by_key(|s| (s.ready, s.conn.is_some(), s.tab == self.sess.tab, s.tab))
             .map(|s| s.tab);
         let Some(tab) = tab else {
-            return self.open_tab(id);
+            return self.open_tab(Some(id));
         };
         self.select(tab);
         if self.sess.conn.is_none() {
             self.reconnect(tab);
         }
     }
-    fn open_tab(&mut self, id: usize) {
+    fn start_local(&mut self) {
+        if self.vault.is_some() && !self.started {
+            self.started = true;
+            if !self.sess.has_tab() {
+                self.open_tab(None);
+            }
+        }
+    }
+    fn open_tab(&mut self, host: Option<usize>) {
         let instance = self
             .sessions()
-            .filter(|s| s.host == Some(id))
+            .filter(|s| s.has_tab() && s.host == host)
             .map(|s| s.instance)
             .max()
             .unwrap_or(0)
@@ -417,19 +449,21 @@ impl App {
         let fresh = Session {
             tab: self.next_tab,
             instance,
-            host: Some(id),
-            files_open: self.sess.host.is_none() && self.sess.files_open,
+            host,
+            files_open: !self.sess.has_tab() && self.sess.files_open,
             ..Default::default()
         };
         let old = std::mem::replace(&mut self.sess, fresh);
-        if old.host.is_some() {
+        if old.has_tab() {
             self.background.push(old);
         }
         self.reconnect(self.sess.tab);
     }
     fn reconnect(&mut self, tab: u64) {
-        if let Some(id) = self.session(tab).and_then(|s| s.host) {
-            let host = self.vault.as_ref().unwrap().config.hosts[id].clone();
+        if let Some(session) = self.session(tab) {
+            let host = session
+                .host
+                .map(|id| self.vault.as_ref().unwrap().config.hosts[id].clone());
             self.session_mut(tab).unwrap().reconnect(host);
         }
     }
@@ -567,6 +601,7 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
         }
+        self.start_local();
         self.pump();
         self.mcp_tick(ctx);
     }
@@ -633,5 +668,7 @@ fn main() -> eframe::Result {
     )
 }
 
+#[cfg(test)]
+mod local_tests;
 #[cfg(test)]
 mod loopback;

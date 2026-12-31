@@ -38,7 +38,7 @@ fn add_host() -> Dialog {
     h.port = 22;
     host::form(None, h)
 }
-fn file_row(ui: &mut Ui, e: &Entry, pick: bool) -> (bool, bool) {
+fn file_row(ui: &mut Ui, e: &Entry, pick: bool, allow_download: bool) -> (bool, bool) {
     let (glyph, color) = icon(e);
     let (area, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
     let pen = ui.painter();
@@ -52,7 +52,7 @@ fn file_row(ui: &mut Ui, e: &Entry, pick: bool) -> (bool, bool) {
     } else {
         size(e.size)
     };
-    let right = area.right() - if pick { 8. } else { 31. };
+    let right = area.right() - if allow_download { 31. } else { 8. };
     let l = pen.text(
         pos2(right, y),
         Align2::RIGHT_CENTER,
@@ -71,7 +71,7 @@ fn file_row(ui: &mut Ui, e: &Entry, pick: bool) -> (bool, bool) {
         FontId::proportional(14.),
         INK,
     );
-    let extra = if !pick && !e.dir && !e.link {
+    let extra = if allow_download && !e.dir && !e.link {
         let rect = Rect::from_center_size(pos2(area.right() - 12., y), vec2(24., 26.));
         let r = ui.interact(rect, response.id.with("download"), Sense::click());
         icons::draw(
@@ -94,7 +94,7 @@ fn frame() -> Frame {
 }
 enum TabAction {
     Connect(usize),
-    Open(usize),
+    Open(Option<usize>),
     Select(u64),
     Reconnect(u64),
     Disconnect(u64),
@@ -191,6 +191,16 @@ fn menu_divider(ui: &mut Ui) {
 }
 
 impl Session {
+    fn endpoint(&self, hosts: &[Host]) -> String {
+        if let Some(shell) = &self.local {
+            format!("{} · {}", std::env::consts::OS, shell)
+        } else if let Some(i) = self.host {
+            let h = &hosts[i];
+            format!("{}@{}:{}", h.user, h.addr, h.port)
+        } else {
+            String::new()
+        }
+    }
     pub(super) fn status(&self) -> (&'static str, Color32) {
         if !self.waiting.is_empty() || self.term.awaiting() {
             ("等待处理", WARN)
@@ -210,7 +220,9 @@ impl Session {
 
 impl App {
     pub fn panels(&mut self, ui: &mut Ui) {
-        let mut tab_action = None;
+        let mut tab_action = (self.sess.dialog.is_none()
+            && ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::T)))
+        .then_some(TabAction::Open(None));
         Panel::bottom("bottom")
             .frame(
                 Frame::new()
@@ -221,7 +233,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let s = &self.sess;
                     let status = if s.ready {
-                        "已连接   SSH"
+                        s.local.as_deref().unwrap_or("已连接   SSH")
                     } else if s.conn.is_some() {
                         "正在连接"
                     } else {
@@ -249,8 +261,14 @@ impl App {
                         }
                         ui.separator();
                         ui.label(format!("↓ {}/s    ↑ {}/s", size(v.rx), size(v.tx)));
-                    } else if s.ready {
+                    } else if s.ready && s.local.is_none() {
                         ui.weak("等待 Linux 主机采样…");
+                    } else if s.ready
+                        && let Some(path) = s.term.directory()
+                    {
+                        ui.separator();
+                        ui.add(Label::new(RichText::new(path).color(MUTED)).truncate())
+                            .on_hover_text(path);
                     }
                     if s.working {
                         ui.spinner();
@@ -345,6 +363,31 @@ impl App {
                 }
             });
         });
+        ui.horizontal(|ui| {
+            let selected = self.sess.local.is_some();
+            if icons::button(
+                ui,
+                "terminal",
+                "本地终端",
+                if selected { SELECTED } else { HEADER_FILL },
+                if selected { ACCENT } else { INK },
+            ) {
+                let local = self
+                    .sessions()
+                    .filter(|s| s.local.is_some())
+                    .max_by_key(|s| (s.conn.is_some(), s.tab == self.sess.tab, s.tab));
+                *tab_action = Some(match local {
+                    Some(s) if s.conn.is_some() => TabAction::Select(s.tab),
+                    Some(s) if s.tab == self.sess.tab => TabAction::Reconnect(s.tab),
+                    _ => TabAction::Open(None),
+                });
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if header_tool(ui, "plus", "新建本地终端  Ctrl+Shift+T") {
+                    *tab_action = Some(TabAction::Open(None));
+                }
+            });
+        });
         self.search_active = ui
             .add(
                 TextEdit::singleline(&mut self.filter)
@@ -422,7 +465,7 @@ impl App {
                         *tab_action = Some(TabAction::Connect(idx));
                     }
                     if menu_item(ui, "plus", "在新标签页中打开", true) {
-                        *tab_action = Some(TabAction::Open(idx));
+                        *tab_action = Some(TabAction::Open(Some(idx)));
                     }
                     menu_divider(ui);
                     if menu_item(ui, "copy", "复制主机地址", true) {
@@ -448,6 +491,7 @@ impl App {
         });
     }
     fn files(&mut self, ui: &mut Ui) {
+        let local = self.sess.local.is_some();
         let drop_rect = ui.available_rect_before_wrap();
         let mut job = None;
         let current = self
@@ -471,12 +515,14 @@ impl App {
                             self.sess.notice.clear();
                             self.sess.dialog = Some(Dialog::Folder(String::new()))
                         }
-                        if header_tool(ui, "folder", "上传文件夹")
+                        if !local
+                            && header_tool(ui, "folder", "上传文件夹")
                             && let Some(p) = rfd::FileDialog::new().pick_folder()
                         {
                             job = Some(Job::Upload(cwd.into(), vec![p]))
                         }
-                        if header_tool(ui, "upload", "上传文件")
+                        if !local
+                            && header_tool(ui, "upload", "上传文件")
                             && let Some(p) = rfd::FileDialog::new().pick_file()
                         {
                             job = Some(Job::Upload(cwd.into(), vec![p]))
@@ -491,7 +537,11 @@ impl App {
         if !self.sess.ready {
             ui.separator();
             ui.add_space(8.);
-            ui.weak("连接主机后浏览远程文件");
+            ui.weak(if local {
+                "启动本地终端后浏览文件"
+            } else {
+                "连接主机后浏览远程文件"
+            });
             return;
         }
         if self.sess.open_requested.is_some() {
@@ -570,7 +620,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 1.;
                     for e in &l.entries {
                         let path = join(cwd, &e.name);
-                        let (open, download) = file_row(ui, e, false);
+                        let (open, download) = file_row(ui, e, false, !local);
                         if download {
                             if let Some(local) = rfd::FileDialog::new()
                                 .set_file_name(e.name.replace(['\\', '/', ':'], "_"))
@@ -587,11 +637,16 @@ impl App {
                         }
                     }
                     if l.entries.is_empty() {
-                        ui.weak("空目录 · 可拖入文件或文件夹上传");
+                        ui.weak(if local {
+                            "空目录"
+                        } else {
+                            "空目录 · 可拖入文件或文件夹上传"
+                        });
                     }
                 });
-            directory_footer(ui, l, self.sess.usage.as_ref(), self.sess.measuring);
-            if self.sess.dialog.is_none()
+            directory_footer(ui, l, self.sess.usage.as_ref(), self.sess.measuring, local);
+            if !local
+                && self.sess.dialog.is_none()
                 && self.sess.files_open
                 && !self.sess.term.picking
                 && !Popup::is_any_open(ui.ctx())
@@ -667,7 +722,11 @@ impl App {
     }
     fn tabs(&self, ui: &mut Ui, action: &mut Option<TabAction>) {
         let hosts = &self.vault.as_ref().unwrap().config.hosts;
-        let mut tabs: Vec<_> = self.sessions().filter_map(|s| Some((s.host?, s))).collect();
+        let mut tabs: Vec<_> = self
+            .sessions()
+            .filter(|s| s.has_tab())
+            .map(|s| (s.host, s))
+            .collect();
         tabs.sort_by_key(|(_, s)| s.tab);
         if tabs.is_empty() {
             return;
@@ -686,7 +745,7 @@ impl App {
         let width = ((room + gap) / count as f32 - gap).min(156.);
         for &(host, session) in &tabs[first..first + count] {
             let selected = session.tab == self.sess.tab;
-            let h = &hosts[host];
+            let h = host.map(|i| &hosts[i]);
             let (rect, _) = ui.allocate_exact_size(vec2(width, HEADER_HEIGHT), Sense::hover());
             let id = ui.scope_id().with(("tab", session.tab));
             let mut x = rect;
@@ -721,7 +780,7 @@ impl App {
                 name_width -= number.width() + 7.;
             }
             let mut job = text::LayoutJob::simple_singleline(
-                h.name.clone(),
+                h.map_or_else(|| "本地终端".into(), |h| h.name.clone()),
                 FontId::proportional(14.),
                 if selected { INK } else { MUTED },
             );
@@ -761,28 +820,24 @@ impl App {
                 }
             });
             tab.on_hover_text(format!(
-                "{}  ·  {}\n{}@{}:{}",
-                session.title(h),
+                "{}  ·  {}\n{}",
+                session.title(hosts),
                 state,
-                h.user,
-                h.addr,
-                h.port
+                session.endpoint(hosts)
             ));
             close.on_hover_text("关闭标签");
         }
         if overflow {
             ui.menu_button("•••", |ui| {
                 ScrollArea::vertical().max_height(340.).show(ui, |ui| {
-                    for &(host, session) in &tabs {
-                        let h = &hosts[host];
+                    for &(_, session) in &tabs {
                         if ui
                             .selectable_label(
                                 session.tab == self.sess.tab,
                                 format!(
-                                    "{}  ·  {}@{}  ·  {}",
-                                    session.title(h),
-                                    h.user,
-                                    h.addr,
+                                    "{}  ·  {}  ·  {}",
+                                    session.title(hosts),
+                                    session.endpoint(hosts),
                                     session.status().0
                                 ),
                             )
@@ -800,7 +855,7 @@ impl App {
     }
     fn shell(&mut self, ui: &mut Ui, tab_action: &mut Option<TabAction>) {
         let mut lock = false;
-        let wrap_tabs = self.sess.host.is_some()
+        let wrap_tabs = self.sess.has_tab()
             && ui.available_width()
                 < if self.background.is_empty() {
                     450.
@@ -826,7 +881,7 @@ impl App {
                 lock = header_tool(ui, "lock", "锁定  Ctrl+Shift+L");
                 self.file_toggle(ui, compact);
                 ui.separator();
-                if self.sess.host.is_some() {
+                if self.sess.has_tab() {
                     if !self.sess.ready && self.sess.conn.is_none() {
                         let reconnect = if compact {
                             header_tool(ui, "rotate-cw", "重新连接")
@@ -858,7 +913,7 @@ impl App {
                     }
                     ui.add(Spinner::new().size(16.));
                 }
-                if !wrap_tabs && self.sess.host.is_some() && ui.available_width() >= 54. {
+                if !wrap_tabs && self.sess.has_tab() && ui.available_width() >= 54. {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         self.tabs(ui, tab_action);
                     });
@@ -873,7 +928,7 @@ impl App {
             self.settings(Page::Security);
             self.sess.notice = "请先设置主密码".into();
         }
-        if self.sess.host.is_none() {
+        if !self.sess.has_tab() {
             self.start_page(ui);
             return;
         }
@@ -901,7 +956,7 @@ impl App {
             {
                 self.action(act);
             }
-        } else if self.sess.host.is_some() {
+        } else if self.sess.has_tab() {
             if self.sess.conn.is_some() {
                 ui.spinner();
             }
@@ -946,7 +1001,7 @@ impl App {
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.;
                                 for e in &l.entries {
-                                    if !e.link && file_row(ui, e, true).0 {
+                                    if !e.link && file_row(ui, e, true, false).0 {
                                         let p = join(&l.path, &e.name);
                                         if e.dir { go = Some(p) } else { add = Some(p) }
                                     }
@@ -1124,7 +1179,13 @@ impl App {
     }
 }
 
-fn directory_footer(ui: &mut Ui, l: &Listing, usage: Option<&remote::Usage>, pending: bool) {
+fn directory_footer(
+    ui: &mut Ui,
+    l: &Listing,
+    usage: Option<&remote::Usage>,
+    pending: bool,
+    local: bool,
+) {
     ui.separator();
     ui.spacing_mut().item_spacing.y = 4.;
     let dirs = l.entries.iter().filter(|e| e.dir).count();
@@ -1138,7 +1199,18 @@ fn directory_footer(ui: &mut Ui, l: &Listing, usage: Option<&remote::Usage>, pen
         .on_hover_text("仅统计本层");
     ui.horizontal(|ui| {
         icons::mark(ui, "hard-drive", 15., MUTED);
-        if let Some(u) = usage {
+        if local {
+            let bytes = l
+                .entries
+                .iter()
+                .filter(|e| !e.dir && !e.link)
+                .fold(0u64, |n, e| n.saturating_add(e.size));
+            ui.label(
+                RichText::new(format!("本层文件大小 {}", files::size(bytes)))
+                    .color(MUTED)
+                    .size(12.),
+            );
+        } else if let Some(u) = usage {
             let ratio = u.bytes as f64 / u.total as f64;
             let pct = if ratio > 0. && ratio < 0.001 {
                 "<0.1%".to_string()

@@ -153,8 +153,8 @@ impl App {
                             );
                         } else {
                             let msg = if self.sessions().any(|s| s.ready) {
-                                "SSH 仍保持连接，解锁后可继续当前会话。"
-                            } else if self.sess.host.is_some() {
+                                "终端仍在运行，解锁后可继续当前会话。"
+                            } else if self.sess.has_tab() {
                                 "会话记录已保留，解锁后可查看连接状态。"
                             } else {
                                 "解锁后可访问已加密的主机和设置。"
@@ -237,7 +237,6 @@ impl App {
                     }
                     Dialog::CloseTab(i) => {
                         let session = self.session(*i).unwrap();
-                        let host = &hosts[session.host.unwrap()];
                         close |= heading(ui, "terminal", "关闭终端标签");
                         inset().show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -246,7 +245,15 @@ impl App {
                             } else {
                                 "即将关闭".into()
                             };
-                            host_row(ui, host, &caption, ACCENT);
+                            if let Some(id) = session.host {
+                                host_row(ui, &hosts[id], &caption, ACCENT);
+                            } else if let Some(shell) = &session.local {
+                                ui.horizontal(|ui| {
+                                    icons::mark(ui, "terminal", 16., ACCENT);
+                                    ui.label(session.title(hosts));
+                                    ui.weak(shell);
+                                });
+                            }
                         });
                         note(
                             ui,

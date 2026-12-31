@@ -444,6 +444,10 @@ impl Terminal {
                 && !s.alternate_screen()
                 && !self.pending
                 && (row.trim_end() == run.prompt.trim_end()
+                    || (crate::prompt::Prompt::parse(&run.prompt)
+                        .is_some_and(|p| crate::prompt::windows_path(&p.path))
+                        && crate::prompt::Prompt::parse(&row)
+                            .is_some_and(|p| crate::prompt::windows_path(&p.path)))
                     || (prefix.contains('@')
                         && row.starts_with(prefix)
                         && row.trim_end().chars().last() == run.prompt.trim_end().chars().last()));
@@ -473,8 +477,20 @@ impl Terminal {
     pub fn direct(&self) -> bool {
         self.running.is_some() || self.vt.screen().alternate_screen() || self.pending
     }
+    pub fn set_dimensions(&mut self, rows: u16, cols: u16) {
+        self.selection.grid = None;
+        self.vt.screen_mut().set_size(rows, cols);
+        self.dirty = true;
+    }
     pub fn dimensions(&self) -> (u16, u16) {
         self.vt.screen().size()
+    }
+    pub fn cursor_report(&mut self) -> Option<Vec<u8>> {
+        self.vt
+            .callbacks_mut()
+            .cursor
+            .take()
+            .map(|(r, c)| format!("\x1b[{};{}R", r + 1, c + 1).into_bytes())
     }
     pub fn disconnected(&mut self) {
         self.vt.callbacks_mut().directory = None;
@@ -767,7 +783,11 @@ impl Terminal {
         self.vt.callbacks_mut().directory = None;
         self.cd_target = cd_target(command, self.directory());
         // Some terminfo entries only send ED 2, which leaves scrollback intact.
-        if command.trim() == "clear" && !self.direct() {
+        if (command.trim() == "clear"
+            || command.trim().eq_ignore_ascii_case("cls")
+            || command.trim().eq_ignore_ascii_case("Clear-Host"))
+            && !self.direct()
+        {
             self.clear_display();
         }
         self.echo_pending = self.record_prompt(prompt, command);
@@ -980,9 +1000,7 @@ impl Terminal {
             (((rect.width() - 12.) / cell) as u16).max(8),
         );
         if self.dimensions() != (rows, cols) {
-            self.selection.grid = None;
-            self.vt.screen_mut().set_size(rows, cols);
-            self.dirty = true;
+            self.set_dimensions(rows, cols);
             let _ = tx.send(Request::Resize(cols, rows));
         }
         self.tick();
@@ -1434,7 +1452,7 @@ impl Terminal {
             let route = if !self.refs.is_empty() {
                 Route::Ask
             } else {
-                ai::route(&self.line)
+                self.commands.route(&self.line)
             };
             return Some(Action::Submit(route));
         }

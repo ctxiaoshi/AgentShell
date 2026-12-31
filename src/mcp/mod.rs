@@ -131,8 +131,9 @@ impl App {
                 "list_tabs" => {
                     let mut tabs:Vec<_>=std::iter::once(&self.sess).chain(&self.background)
                         .filter_map(|s|{
-                            let id=s.host?;
-                            Some(json!({"tab_id":s.tab,"host_id":id,"title":s.title(&cfg.hosts[id]),
+                            if !s.has_tab(){return None;}
+                            Some(json!({"tab_id":s.tab,"host_id":s.host,"title":s.title(&cfg.hosts),
+                                "kind":if s.local.is_some(){"local"}else{"ssh"},"shell":s.local,
                                 "active":s.tab==self.sess.tab,"connected":s.ready,"state":s.status().0,
                                 "cwd":s.term.directory(),"file_directory":s.files.as_ref().map(|l|&l.path)}))
                         }).collect();
@@ -143,7 +144,7 @@ impl App {
                     let id = call.args["tab_id"].as_u64();
                     let Some(s) = std::iter::once(&mut self.sess)
                         .chain(&mut self.background)
-                        .find(|s| s.host.is_some() && Some(s.tab) == id)
+                        .find(|s| s.has_tab() && Some(s.tab) == id)
                     else {
                         let _ = call
                             .reply
@@ -167,6 +168,9 @@ impl App {
                                 let _ = call.reply.send(result);
                             });
                             continue;
+                        }
+                        "list_files" | "download_file" | "upload_file" if s.local.is_some() => {
+                            Err(anyhow::anyhow!("文件工具需要 SSH 标签"))
                         }
                         "list_files" | "download_file" | "upload_file"
                             if s.ready && (name == "list_files" || cfg.mcp.transfers) =>

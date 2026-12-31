@@ -71,7 +71,13 @@ pub struct Prompt {
     pub root: bool,
 }
 fn path_known(path: &str) -> bool {
-    path == "~" || path.starts_with("~/") || path.starts_with('/')
+    path == "~" || path.starts_with("~/") || path.starts_with('/') || windows_path(path)
+}
+pub fn windows_path(path: &str) -> bool {
+    matches!(
+        path.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
+    )
 }
 impl Prompt {
     pub fn parse(row: &str) -> Option<Self> {
@@ -81,6 +87,14 @@ impl Prompt {
             return None;
         }
         let body = row.strip_suffix(marker)?.trim();
+        let path = body.strip_prefix("PS ").unwrap_or(body);
+        if marker == '>' && windows_path(path) {
+            return Some(Self {
+                who: String::new(),
+                path: path.to_owned(),
+                root: false,
+            });
+        }
         if body.is_empty() || body.chars().any(char::is_control) {
             return None;
         }
@@ -119,6 +133,7 @@ impl Prompt {
 // Only consume exit codes a shell already emits. Never run "echo $?" in the user's session.
 #[derive(Default)]
 pub struct ShellSignals {
+    pub cursor: Option<(u16, u16)>,
     pub exit: Option<i32>,
     pub erased_history: bool,
     pub directory: Option<String>,
@@ -132,6 +147,9 @@ impl vt100::Callbacks for ShellSignals {
         params: &[&[u16]],
         code: char,
     ) {
+        if code == 'n' && first.is_none() && params == [&[6]] {
+            self.cursor = Some(screen.cursor_position());
+        }
         // vt100 implements ED 0-2, but forwards ED 3 (erase saved lines) here.
         // Replace only the saved lines, at exactly this point in the SSH stream.
         if code == 'J' && first.is_none() && params == [&[3]] && !screen.alternate_screen() {
