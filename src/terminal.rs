@@ -125,6 +125,7 @@ impl Selection {
 }
 // Preserve the prompt that accompanied a submission. A later cd or command
 // result must not change the path, branch or exit status on earlier rows.
+#[derive(Clone)]
 struct Echo {
     text: String,
     prefix: usize,
@@ -153,6 +154,7 @@ impl<'a> Echoes<'a> {
     }
 }
 pub struct Terminal {
+    pub(super) viewport: Vec2,
     selection: Selection,
     pub paths: crate::completion::Completer,
     vt: Parser<crate::prompt::ShellSignals>,
@@ -340,6 +342,7 @@ impl Default for Terminal {
     fn default() -> Self {
         Self {
             selection: Selection::default(),
+            viewport: Vec2::ZERO,
             paths: Default::default(),
             size: 14.,
             parts: VecDeque::new(),
@@ -533,6 +536,42 @@ impl Terminal {
         }
         sources.reverse();
         ai::tail(&sources.join("\n"), limit).to_owned()
+    }
+    pub fn screen_text(&mut self, lines: Option<usize>) -> String {
+        let s = self.vt.screen();
+        if lines.is_none() && (s.alternate_screen() || self.parts.is_empty()) {
+            return s.contents();
+        }
+        let count = lines.unwrap_or(usize::from(s.size().0)).max(1);
+        let text = if s.alternate_screen() {
+            s.contents()
+        } else {
+            self.context(128 * 1024)
+        };
+        let start = text
+            .rmatch_indices('\n')
+            .nth(count - 1)
+            .map_or(0, |(i, _)| i + 1);
+        text[start..].to_owned()
+    }
+    // Capture a render-only copy. Never feed input to a live PTY, reveal an
+    // unsent draft, or move the user's scroll position for an MCP screenshot.
+    pub fn snapshot(&self) -> Self {
+        let mut copy = Self {
+            viewport: self.viewport,
+            size: self.size,
+            options: self.options,
+            commands: self.commands.clone(),
+            pending: self.direct(),
+            busy: self.busy,
+            parts: self.parts.clone(),
+            echoes: self.echoes.clone(),
+            echo_pending: self.echo_pending,
+            ..Default::default()
+        };
+        *copy.vt.screen_mut() = self.vt.screen().clone();
+        copy.decoration.metrics = self.decoration.metrics.clone();
+        copy
     }
     fn prompt_line(&self) -> String {
         let s = self.vt.screen();
@@ -928,6 +967,7 @@ impl Terminal {
     pub fn show(&mut self, ui: &mut Ui, tx: &Sender, active: bool) -> Option<Action> {
         self.commands.mark_unknown = self.options.styled();
         let rect = ui.available_rect_before_wrap();
+        self.viewport = rect.size();
         let font = FontId::monospace(self.size);
         let (cell, line) = ui.fonts_mut(|f| {
             (

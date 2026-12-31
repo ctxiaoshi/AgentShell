@@ -81,6 +81,28 @@ Rust 原生 SSH 桌面客户端。界面采用 egui / eframe，终端使用 VT10
 
 ![会话锁定页](docs/locked.png)
 
+## 本机 MCP 服务
+
+可以让支持 [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 的客户端访问正在运行的 AgentShell。服务默认关闭，仅监听本机 IPv4 回环地址。远端沿用现有 SSH 和 SFTP 连接，无须安装 MCP 服务。
+
+1. 打开「设置 → MCP 服务」，开启「本机 MCP 服务」。需要传输文件时，再开启「允许直接上传和下载」。
+2. 点击「复制客户端配置」并保存设置。将复制的 `mcpServers.agentshell` 合并到客户端配置中，保留其他服务器。若客户端使用表单，选择 Streamable HTTP，地址默认是 `http://127.0.0.1:17832/mcp`，请求头为 `Authorization: Bearer <令牌>`。令牌可在同一页复制。
+3. 保持 AgentShell 运行并解锁，在客户端刷新工具列表。先调用 `list_tabs` 确认目标标签的 `tab_id`。同一主机的多个标签各有独立 ID。重启程序后请重新获取 ID。
+
+| 工具 | 参数与用途 |
+| --- | --- |
+| `list_hosts` | 列出主机名称、地址、端口和用户名，不返回密码、密钥路径或模型配置。 |
+| `list_tabs` | 获取标签 ID、主机 ID、标题、当前选中状态、连接状态和目录。 |
+| `get_terminal` | `tab_id` 指定标签，读取最新终端文字。可用 `lines` 请求最近 1 至 1000 行，包含已有的滚动记录和内嵌回答。 |
+| `screenshot_terminal` | `tab_id` 指定标签，返回 PNG 图片。单独渲染该终端的最新画面，不切换标签，不改变滚动位置，不包含其他窗口和未发送的输入草稿。 |
+| `list_files` | `tab_id` 和可选的远程目录 `path`。省略时优先使用终端目录，无法识别时使用 SFTP 起始目录。每页默认 100 项，`limit` 上限 500，从 `next_offset` 继续传入 `offset`。 |
+| `upload_file` | `tab_id`、本机文件或文件夹绝对路径 `local_path`、已存在的远程目录绝对路径 `remote_dir`。保留原名称，跳过目录内的符号链接。 |
+| `download_file` | `tab_id`、远程普通文件绝对路径 `remote_path`、包含文件名的本机绝对路径 `local_path`。本机父目录须已存在。 |
+
+例如，调用 `list_files` 时传入 `{"tab_id":2,"path":"/var/log","limit":50}`。目录查询不会切换文件面板的路径。上传与下载仅在直接传输授权开启时提供，不弹逐次确认框，也不覆盖已有文件。中途取消上传可能留下部分文件。
+
+**请保管好复制的配置和令牌。** 终端输出可能含敏感内容。开启直接传输后，持有令牌的客户端可以访问程序权限范围内的本机和远程路径，范围不限于文件面板当前目录。请仅授权可信客户端，不要把来自终端或远程文件的文字当作传输指令。未设主密码时，令牌随配置明文保存。重置令牌并保存后，需更新客户端配置。锁屏会停止 MCP 服务，解锁后自动恢复，已有 SSH 会话保留。
+
 ## 终端 AI
 
 在设置中填写兼容 Chat Completions 的基础地址（如 https://example.com/v1）或完整的 /chat/completions 接口、模型名及 API Key。仅回环地址允许 HTTP。

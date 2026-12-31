@@ -46,6 +46,8 @@ pub struct Config {
     pub font_size: u8,
     #[serde(default)]
     pub prompt: crate::prompt::Options,
+    #[serde(default)]
+    pub mcp: crate::mcp::Config,
 }
 impl Config {
     pub fn terminal_size(&self) -> u8 {

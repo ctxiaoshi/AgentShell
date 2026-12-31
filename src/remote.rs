@@ -14,11 +14,13 @@ use tokio::{
 };
 
 enum Work {
+    Mcp(crate::mcp::Call),
     File(Job),
     Attachments(Vec<String>, oneshot::Sender<Result<String>>),
     Suggest(String, bool),
 }
 pub enum Request {
+    Mcp(crate::mcp::Call),
     Project(u64, String),
     Suggest(String, bool),
     Usage(String),
@@ -160,6 +162,10 @@ async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Resul
         .and_then(Result::ok);
         while let Some(work) = file_rx.recv().await {
             let job = match work {
+                Work::Mcp(call) => {
+                    call.files(sftp.as_ref()).await;
+                    continue;
+                }
                 Work::File(j) => j,
                 Work::Attachments(paths, mut reply) => {
                     tokio::select! {
@@ -242,6 +248,7 @@ async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Resul
                 Some(Request::Data(bytes))=>ch.data_bytes(bytes).await?,
                 Some(Request::Resize(w,h))=>ch.window_change(w.into(),h.into(),0,0).await?,
                 Some(Request::Files(job))=>{let _=file_tx.send(Work::File(job));}
+                Some(Request::Mcp(call))=>{let _=file_tx.send(Work::Mcp(call));}
                 Some(Request::Suggest(path,term))=>{let _=file_tx.send(Work::Suggest(path,term));}
                 Some(Request::Project(id,path))=>{
                     if let Some(old)=project_task.take(){old.abort();}

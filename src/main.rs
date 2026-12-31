@@ -8,6 +8,7 @@ mod files;
 mod host;
 mod icons;
 mod markdown;
+mod mcp;
 mod panels;
 mod prompt;
 mod remote;
@@ -316,6 +317,7 @@ impl Session {
     }
 }
 struct App {
+    mcp: mcp::Bridge,
     store: PathBuf,
     vault: Option<Vault>,
     password: String,
@@ -337,6 +339,7 @@ impl App {
             Err(e) => (None, format!("{e:#}")),
         };
         Self {
+            mcp: Default::default(),
             store,
             vault,
             password: String::new(),
@@ -364,6 +367,7 @@ impl App {
             return;
         }
         self.vault = None;
+        self.mcp = Default::default();
         self.password.zeroize();
         self.unlock_failed = false;
         self.sess.notice.clear();
@@ -563,9 +567,10 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
         }
+        self.pump();
+        self.mcp_tick(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        self.pump();
         if self.sess.dialog.is_none() {
             self.sess.dialog = self.sess.waiting.pop_front();
         }

@@ -9,6 +9,7 @@ pub enum Page {
     Model,
     Access,
     Security,
+    Mcp,
 }
 impl Page {
     fn info(self) -> (&'static str, &'static str) {
@@ -18,6 +19,7 @@ impl Page {
             Self::Model => ("server", "模型服务"),
             Self::Access => ("shield-check", "命令权限"),
             Self::Security => ("lock", "密码与锁定"),
+            Self::Mcp => ("link", "MCP 服务"),
         }
     }
 }
@@ -30,6 +32,8 @@ pub struct Settings {
     minutes: u32,
     font: u8,
     prompt: prompt::Options,
+    mcp: mcp::Config,
+    copied: Option<Instant>,
     current: Zeroizing<String>,
     new_password: Zeroizing<String>,
     confirm: Zeroizing<String>,
@@ -116,6 +120,8 @@ impl Settings {
             minutes: config.idle_minutes,
             font: config.terminal_size(),
             prompt: config.prompt,
+            mcp: config.mcp.clone(),
+            copied: None,
             current: Default::default(),
             new_password: Default::default(),
             confirm: Default::default(),
@@ -156,6 +162,7 @@ impl Settings {
         cfg.idle_minutes = self.minutes;
         cfg.font_size = self.font;
         cfg.prompt = self.prompt;
+        cfg.mcp = self.mcp.clone();
         vault.save(
             cfg,
             (!self.new_password.is_empty()).then_some(self.new_password.as_str()),
@@ -175,6 +182,7 @@ impl Settings {
             Page::Theme,
             Page::Model,
             Page::Access,
+            Page::Mcp,
             Page::Security,
         ] {
             let (icon, title) = page.info();
@@ -363,6 +371,73 @@ impl Settings {
         }
         caption(ui, "每轮最多执行 5 条命令，执行结果将自动发回模型。");
     }
+    fn mcp(&mut self, ui: &mut Ui, bridge: &mcp::Bridge, saved: &mcp::Config) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("本机 MCP 服务").strong());
+            let (label, color) = if &self.mcp != saved {
+                ("待保存", WARN)
+            } else if bridge.running() {
+                ("运行中", Color32::from_rgb(101, 194, 140))
+            } else if !bridge.error.is_empty() {
+                ("启动失败", WARN)
+            } else {
+                ("已关闭", MUTED)
+            };
+            ui.label(RichText::new(label).size(12.).color(color));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                switch(ui, &mut self.mcp.enabled)
+            });
+        });
+        if self.mcp.enabled && self.mcp.token.is_empty() {
+            self.mcp.rotate();
+        }
+        caption(
+            ui,
+            "授权客户端可读取主机、标签、终端文字及截图，并列出远程目录。锁屏时暂停服务。",
+        );
+        if !bridge.error.is_empty() && self.mcp.enabled {
+            ui.colored_label(WARN, &bridge.error);
+        }
+        ui.add_enabled_ui(self.mcp.enabled,|ui| {
+            dialogs::inset().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label("端口");
+                    ui.add(DragValue::new(&mut self.mcp.port).range(1024..=65535).speed(1.));
+                    ui.add_space(4.);
+                    ui.label(RichText::new(self.mcp.url()).monospace().color(ACCENT));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("复制客户端配置").clicked(){
+                        ui.ctx().copy_text(self.mcp.client_json());
+                        self.copied=Some(Instant::now());
+                    }
+                    if ui.button("复制令牌").clicked(){
+                        ui.ctx().copy_text(self.mcp.token.clone());
+                        self.copied=Some(Instant::now());
+                    }
+                    if self.copied.is_some_and(|t|t.elapsed()<Duration::from_secs(2)){
+                        ui.colored_label(ACCENT,"已复制");
+                        ui.ctx().request_repaint_after(Duration::from_secs(2));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui|{
+                        if ui.button("重置令牌").clicked() {
+                            self.mcp.rotate();
+                            self.copied=None;
+                        }
+                    });
+                });
+            });
+            caption(ui,"使用 Streamable HTTP。配置含访问令牌，请仅交给可信客户端。更改后保存生效。");
+            ui.separator();
+            ui.horizontal(|ui|{
+                ui.label("允许直接上传和下载");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui|switch(ui,&mut self.mcp.transfers));
+            });
+            ui.label(RichText::new("持有令牌的客户端可直接上传本机文件或文件夹、下载远程文件，无需逐次确认。不会覆盖同名文件。").color(WARN).size(13.));
+        });
+    }
+
     fn security(&mut self, ui: &mut Ui, protected: bool) {
         if protected {
             input(
@@ -373,7 +448,10 @@ impl Settings {
                 true,
             );
         } else {
-            ui.colored_label(WARN, "未设置主密码，主机信息与 API Key 将以明文保存。");
+            ui.colored_label(
+                WARN,
+                "未设置主密码，主机信息、API Key 和 MCP 令牌将以明文保存。",
+            );
         }
         input(ui, "新主密码", &mut self.new_password, "留空保持不变", true);
         input(ui, "确认密码", &mut self.confirm, "再次输入新主密码", true);
@@ -452,6 +530,9 @@ impl Settings {
                         Page::Theme => self.themes(ui),
                         Page::Model => self.model(ui),
                         Page::Access => self.access(ui),
+                        Page::Mcp => {
+                            self.mcp(ui, &app.mcp, &app.vault.as_ref().unwrap().config.mcp)
+                        }
                         Page::Security => {
                             self.security(ui, app.vault.as_ref().unwrap().protected())
                         }
@@ -475,6 +556,7 @@ impl Settings {
                     match self.save(app.vault.as_mut().unwrap(), &app.store) {
                         Ok(()) => {
                             app.last = Instant::now();
+                            ctx.request_repaint();
                             close = true;
                         }
                         Err(e) => self.error = format!("{e:#}"),

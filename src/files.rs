@@ -1,6 +1,6 @@
 use crate::editor::{Editor, TEXT_LIMIT};
 use aes_gcm::aead::{OsRng, rand_core::RngCore};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use russh_sftp::protocol::FileAttributes;
 use russh_sftp::{client::SftpSession as Sftp, protocol::OpenFlags as Flags};
 use std::{
@@ -166,7 +166,7 @@ fn preview(path: &str, data: Vec<u8>) -> Result<(Vec<Entry>, bool)> {
     }
     Ok((entries, false))
 }
-async fn upload(s: &Sftp, dir: &str, root: PathBuf) -> Result<()> {
+pub(super) async fn upload(s: &Sftp, dir: &str, root: PathBuf) -> Result<()> {
     ensure!(!root.is_symlink(), "不上传软链接");
     let base = root.parent().context("请选择具体的文件或文件夹")?;
     for item in WalkDir::new(&root).follow_links(false) {
@@ -232,6 +232,25 @@ pub async fn attachments(s: Option<&Sftp>, paths: Vec<String>) -> Result<String>
         }
     }
     Ok(prompt)
+}
+
+pub(super) async fn download(s: &Sftp, path: &str, local: PathBuf, overwrite: bool) -> Result<()> {
+    ensure!(
+        s.symlink_metadata(path).await?.file_type().is_file(),
+        "只能下载普通文件"
+    );
+    let mut f = s.open(path).await?;
+    let tmp = tempfile::NamedTempFile::new_in(local.parent().context("路径错误")?)?;
+    let mut dest = tokio::fs::File::from_std(tmp.reopen()?);
+    tokio::io::copy(&mut f, &mut dest).await?;
+    dest.flush().await?;
+    drop(dest);
+    if overwrite {
+        tmp.persist(local)?;
+    } else {
+        tmp.persist_noclobber(local)?;
+    }
+    Ok(())
 }
 
 pub async fn run(s: Option<&Sftp>, job: Job) -> Result<Change> {
@@ -341,16 +360,7 @@ pub async fn run(s: Option<&Sftp>, job: Job) -> Result<Change> {
             }))
         }
         Job::Download(p, local) => {
-            if !s.symlink_metadata(p.as_str()).await?.file_type().is_file() {
-                bail!("只能下载普通文件")
-            }
-            let mut f = s.open(p.as_str()).await?;
-            let tmp = tempfile::NamedTempFile::new_in(local.parent().context("路径错误")?)?;
-            let mut dest = tokio::fs::File::from_std(tmp.reopen()?);
-            tokio::io::copy(&mut f, &mut dest).await?;
-            dest.flush().await?;
-            drop(dest);
-            tmp.persist(local)?;
+            download(s, &p, local, true).await?;
             Ok(Change::Done("下载完成".into()))
         }
         Job::Mkdir(p) => {

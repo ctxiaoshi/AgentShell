@@ -2,6 +2,7 @@ use crate::{ACCENT, BORDER, INK, MUTED, PANEL, icons};
 use eframe::egui::*;
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
+#[derive(Clone)]
 pub enum Part {
     Shell(String),
     Reply(String),

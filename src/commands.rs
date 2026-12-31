@@ -14,7 +14,7 @@ else
   sh -c 'IFS=:; for d in $PATH; do for f in "$d"/*; do if [ -f "$f" ] && [ -x "$f" ]; then printf "%s\n" "${f##*/}"; fi; done; done'
 fi"#;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Commands {
     names: Option<HashSet<String>>,
     pub mark_unknown: bool,

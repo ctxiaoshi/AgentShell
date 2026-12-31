@@ -12,7 +12,7 @@ use tokio::{
     net::TcpListener,
 };
 #[derive(Default)]
-struct Files(bool);
+struct Files(bool, Vec<u8>);
 impl russh_sftp::server::Handler for Files {
     type Error = StatusCode;
     fn unimplemented(&self) -> StatusCode {
@@ -45,6 +45,72 @@ impl russh_sftp::server::Handler for Files {
             files: vec![File::new("README.md", FileAttributes::default())],
         })
     }
+    async fn open(
+        &mut self,
+        id: u32,
+        path: String,
+        flags: russh_sftp::protocol::OpenFlags,
+        _: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        use russh_sftp::protocol::OpenFlags;
+        if path != "/demo/target/payload.bin" {
+            return Err(StatusCode::NoSuchFile);
+        }
+        if flags.contains(OpenFlags::WRITE) {
+            assert!(flags.contains(OpenFlags::EXCLUDE));
+            if !self.1.is_empty() {
+                return Err(StatusCode::Failure);
+            }
+        }
+        Ok(Handle {
+            id,
+            handle: path.into(),
+        })
+    }
+    async fn lstat(
+        &mut self,
+        id: u32,
+        path: String,
+    ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
+        if path != "/demo/target/payload.bin" {
+            return Err(StatusCode::NoSuchFile);
+        }
+        Ok(russh_sftp::protocol::Attrs {
+            id,
+            attrs: FileAttributes {
+                permissions: Some(0o100600),
+                size: Some(self.1.len() as u64),
+                ..FileAttributes::empty()
+            },
+        })
+    }
+    async fn write(
+        &mut self,
+        id: u32,
+        _: SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        assert_eq!(offset as usize, self.1.len());
+        self.1.extend(data);
+        Ok(Uploads::ok(id))
+    }
+    async fn read(
+        &mut self,
+        id: u32,
+        _: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<russh_sftp::protocol::Data, StatusCode> {
+        let start = offset as usize;
+        if start >= self.1.len() {
+            return Err(StatusCode::Eof);
+        }
+        Ok(russh_sftp::protocol::Data {
+            id,
+            data: self.1[start..(start + len as usize).min(self.1.len())].to_vec(),
+        })
+    }
     async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
         Ok(Status {
             id,
@@ -55,7 +121,7 @@ impl russh_sftp::server::Handler for Files {
     }
 }
 #[derive(Default)]
-struct Server(
+pub(super) struct Server(
     std::collections::HashMap<ChannelId, Channel<Msg>>,
     Option<ChannelId>,
 );
@@ -386,6 +452,7 @@ fn settings_and_lock_render() -> Result<()> {
         (Page::Theme, "Powerline"),
         (Page::Model, "模型名称"),
         (Page::Access, "完全控制"),
+        (Page::Mcp, "允许直接上传和下载"),
         (Page::Security, "自动锁定"),
     ] {
         app.settings(page);

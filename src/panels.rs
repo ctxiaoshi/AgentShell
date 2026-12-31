@@ -191,7 +191,7 @@ fn menu_divider(ui: &mut Ui) {
 }
 
 impl Session {
-    fn status(&self) -> (&'static str, Color32) {
+    pub(super) fn status(&self) -> (&'static str, Color32) {
         if !self.waiting.is_empty() || self.term.awaiting() {
             ("等待处理", WARN)
         } else if self.term.busy {
