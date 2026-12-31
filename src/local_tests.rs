@@ -86,11 +86,30 @@ async fn local_interactive_session() -> anyhow::Result<()> {
     app.select(id);
     assert!(app.sess.term.context(4096).contains(expected));
     app.close_tab(new);
+    assert!(app.background.is_empty());
     app.sess.term.line = "exit".into();
     app.action(Action::Submit(Route::Shell));
     wait(&mut app, |s| s.conn.is_none()).await;
     app.close_tab(id);
     app.start_local();
     assert!(!app.sess.has_tab());
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_resource_samples() -> anyhow::Result<()> {
+    let mut rx = local_stats::monitor().unwrap();
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(12), rx.changed()).await??;
+        let s = rx.borrow_and_update().unwrap();
+        eprintln!(
+            "CPU {:.1}% RAM {:.1}% disk {:?} GPU {:?} RX {} TX {}",
+            s.cpu, s.ram, s.disk, s.gpu, s.rx, s.tx
+        );
+        assert!((0. ..=100.).contains(&s.cpu));
+        assert!(s.ram > 0. && s.ram <= 100.);
+        assert!(s.gpu.is_none_or(|v| (0. ..=100.).contains(&v)));
+        assert!(s.disk.is_none_or(|v| (0. ..=100.).contains(&v)));
+    }
     Ok(())
 }

@@ -109,6 +109,8 @@ fn file_row(ui: &mut Ui, e: &Entry, mode: FileRow) -> (Response, bool) {
 
 pub(super) struct AttachmentPicker {
     listing: Listing,
+    query: String,
+    matches: Vec<usize>,
     selected: usize,
     reveal: bool,
 }
@@ -116,10 +118,34 @@ impl From<Listing> for AttachmentPicker {
     fn from(mut listing: Listing) -> Self {
         listing.entries.retain(|e| !e.link);
         Self {
+            query: String::new(),
+            matches: (0..listing.entries.len()).collect(),
             listing,
             selected: 0,
             reveal: true,
         }
+    }
+}
+impl AttachmentPicker {
+    fn filter(&mut self, query: &str) {
+        if self.query == query {
+            return;
+        }
+        self.query.clear();
+        self.query.push_str(query);
+        let needle = query.to_lowercase();
+        self.matches.clear();
+        self.matches.extend(
+            self.listing
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    (needle.is_empty() || e.name.to_lowercase().contains(&needle)).then_some(i)
+                }),
+        );
+        self.selected = 0;
+        self.reveal = true;
     }
 }
 impl Session {
@@ -151,30 +177,24 @@ impl Session {
     fn attach_path(&mut self, path: String) {
         self.close_picker();
         let t = &mut self.term;
-        if t.line.as_bytes().get(t.mention) != Some(&b'@') {
+        if t.mention_filter().is_none() {
             return;
         }
-        t.line
-            .replace_range(t.mention..t.mention + 1, &format!("@{path} "));
-        t.cursor_target = Some(t.line[..t.mention].chars().count() + path.chars().count() + 2);
+        t.replace_mention(&format!("@{path} "));
         if !t.refs.contains(&path) {
             t.refs.push(path);
         }
     }
 
-    // Run before the shell TextEdit so navigation never moves its caret or submits a draft.
-    fn picker_keys(&mut self, ctx: &Context) {
-        if !self.term.picker_accepts_keys() {
-            return;
+    fn browse_mentions(&mut self, path: String) {
+        if self.term.mention_filter().is_some() {
+            self.term.replace_mention("@");
+            self.job(Job::List(path, true));
         }
-        let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
-        let cancel = key(Key::Escape);
-        let left = key(Key::ArrowLeft);
-        let right = key(Key::ArrowRight);
-        let up = key(Key::ArrowUp);
-        let down = key(Key::ArrowDown);
-        let enter = key(Key::Enter);
-        if cancel {
+    }
+
+    pub(super) fn picker_key(&mut self, key: Key) {
+        if key == Key::Escape {
             self.close_picker();
             return;
         }
@@ -184,28 +204,30 @@ impl Session {
         if self.working {
             return;
         }
+        picker.filter(self.term.mention_filter().unwrap_or_default());
         let l = &picker.listing;
-        let n = l.entries.len();
-        if n > 0 && (up || down) {
-            picker.selected = if up {
+        let n = picker.matches.len();
+        if n > 0 && matches!(key, Key::ArrowUp | Key::ArrowDown) {
+            picker.selected = if key == Key::ArrowUp {
                 (picker.selected + n - 1) % n
             } else {
                 (picker.selected + 1) % n
             };
             picker.reveal = true;
         }
-        if left {
+        if key == Key::ArrowLeft {
             let path = parent(&l.path);
             if path != l.path {
-                self.job(Job::List(path, true));
+                self.browse_mentions(path);
             }
-        } else if let Some(e) = l.entries.get(picker.selected) {
-            if enter {
+        } else if let Some(&i) = picker.matches.get(picker.selected) {
+            let e = &l.entries[i];
+            if key == Key::Enter {
                 let path = join(&l.path, &e.name);
                 self.attach_path(path);
-            } else if right && e.dir {
+            } else if key == Key::ArrowRight && e.dir {
                 let path = join(&l.path, &e.name);
-                self.job(Job::List(path, true));
+                self.browse_mentions(path);
             }
         }
     }
@@ -363,12 +385,22 @@ impl App {
                         "未连接"
                     };
                     ui.colored_label(if s.ready { ACCENT } else { MUTED }, format!("●  {status}"));
-                    if let Some(v) = &s.stats {
+                    let local = s.local.is_some();
+                    let stats = if local {
+                        self.local_stats.as_ref().and_then(|rx| *rx.borrow())
+                    } else {
+                        s.stats
+                    };
+                    if let Some(v) = stats {
                         for (glyph, label, pct) in [
                             ("cpu", "CPU", Some(v.cpu)),
                             ("memory-stick", "内存", Some(v.ram)),
                             ("monitor", "GPU", v.gpu),
-                            ("hard-drive", "磁盘 /", Some(v.disk)),
+                            (
+                                "hard-drive",
+                                if local { "系统盘" } else { "磁盘 /" },
+                                v.disk,
+                            ),
                         ] {
                             if let Some(n) = pct {
                                 ui.separator();
@@ -384,9 +416,16 @@ impl App {
                         }
                         ui.separator();
                         ui.label(format!("↓ {}/s    ↑ {}/s", size(v.rx), size(v.tx)));
-                    } else if s.ready && s.local.is_none() {
-                        ui.weak("等待 Linux 主机采样…");
-                    } else if s.ready
+                    } else if s.ready {
+                        ui.weak(if local {
+                            "等待本机采样…"
+                        } else {
+                            "等待 Linux 主机采样…"
+                        });
+                    }
+                    if local
+                        && s.ready
+                        && ui.available_width() > 100.
                         && let Some(path) = s.term.directory()
                     {
                         ui.separator();
@@ -483,31 +522,6 @@ impl App {
                 }
                 if header_tool(ui, "plus", "添加主机") {
                     self.sess.dialog = Some(add_host())
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            let selected = self.sess.local.is_some();
-            if icons::button(
-                ui,
-                "terminal",
-                "本地终端",
-                if selected { SELECTED } else { HEADER_FILL },
-                if selected { ACCENT } else { INK },
-            ) {
-                let local = self
-                    .sessions()
-                    .filter(|s| s.local.is_some())
-                    .max_by_key(|s| (s.conn.is_some(), s.tab == self.sess.tab, s.tab));
-                *tab_action = Some(match local {
-                    Some(s) if s.conn.is_some() => TabAction::Select(s.tab),
-                    Some(s) if s.tab == self.sess.tab => TabAction::Reconnect(s.tab),
-                    _ => TabAction::Open(None),
-                });
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if header_tool(ui, "plus", "新建本地终端  Ctrl+Shift+T") {
-                    *tab_action = Some(TabAction::Open(None));
                 }
             });
         });
@@ -1052,7 +1066,7 @@ impl App {
             self.sess.notice = "请先设置主密码".into();
         }
         if !self.sess.has_tab() {
-            self.start_page(ui);
+            self.start_page(ui, tab_action);
             return;
         }
         if wrap_tabs {
@@ -1069,9 +1083,6 @@ impl App {
             if right && active {
                 ui.memory_mut(|m| m.stop_text_input());
                 self.sess.term.focus = true;
-            }
-            if active {
-                self.sess.picker_keys(ui.ctx());
             }
             if let Some(c) = &self.sess.conn
                 && let Some(act) = ui
@@ -1096,6 +1107,13 @@ impl App {
         let Some(picker) = &mut self.sess.picker else {
             return;
         };
+        picker.filter(self.sess.term.mention_filter().unwrap_or_default());
+        if picker.matches.is_empty() && !picker.query.is_empty() {
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                self.sess.close_picker();
+            }
+            return;
+        }
         let l = &picker.listing;
         let reveal = std::mem::take(&mut picker.reveal);
         let mut add = None;
@@ -1106,7 +1124,7 @@ impl App {
             self.sess.term.anchor,
             WIDTH,
             30.,
-            l.entries.len().clamp(1, 8),
+            picker.matches.len().clamp(1, 8),
         );
         let area = Area::new(Id::unique(("picker", self.sess.tab)))
             .order(Order::Foreground)
@@ -1141,7 +1159,8 @@ impl App {
                                         go = Some(parent(&l.path));
                                     }
                                 }
-                                for (i, e) in l.entries.iter().enumerate() {
+                                for (i, &index) in picker.matches.iter().enumerate() {
+                                    let e = &l.entries[index];
                                     let selected = picker.selected == i;
                                     let (row, _) = file_row(ui, e, FileRow::Pick { selected });
                                     if selected && reveal {
@@ -1160,7 +1179,7 @@ impl App {
             self.sess.close_picker();
         } else if !self.sess.working {
             if let Some(p) = go {
-                self.sess.job(Job::List(p, true));
+                self.sess.browse_mentions(p);
             } else if let Some(p) = add {
                 self.sess.attach_path(p);
             }
@@ -1200,7 +1219,7 @@ fn path_field(ui: &mut Ui, value: &mut String, label: &str, hint: &str) {
     });
 }
 impl App {
-    fn start_page(&mut self, ui: &mut Ui) {
+    fn start_page(&mut self, ui: &mut Ui, tab_action: &mut Option<TabAction>) {
         let width = (ui.available_width() - 32.).clamp(300., 450.);
         let height = ui.available_height();
         let margin = ((ui.available_width() - width) * 0.5).max(0.);
@@ -1213,9 +1232,11 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 9.;
                     ui.horizontal(|ui| {
                         icons::mark(ui, "server", 22., MUTED);
-                        ui.label(RichText::new("新建 SSH 连接").size(21.).strong());
+                        ui.label(RichText::new("新建连接").size(21.).strong());
                     });
-                    ui.add_space(8.);
+                    if host::connection_type(ui) {
+                        *tab_action = Some(TabAction::Open(None));
+                    }
                     let h = &mut self.draft;
                     ui.label("名称");
                     editor(ui, &mut h.name, "可选，默认使用主机地址", false);

@@ -300,10 +300,11 @@ async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Resul
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 pub struct Stats {
     pub cpu: f32,
     pub ram: f32,
-    pub disk: f32,
+    pub disk: Option<f32>,
     pub rx: u64,
     pub tx: u64,
     pub gpu: Option<f32>,
@@ -330,7 +331,7 @@ fn parse(buf: &[u8]) -> Result<Stats> {
     Ok(Stats {
         cpu: (100. * (1. - (v[5] - v[1]) / (v[4] - v[0]))) as f32,
         ram: v[8] as f32,
-        disk: v[9] as f32,
+        disk: Some(v[9] as f32),
         rx: (v[6] - v[2]) as u64,
         tx: (v[7] - v[3]) as u64,
         gpu: v.get(10).map(|n| *n as f32),
@@ -505,14 +506,21 @@ async fn attachment_picker_routes_keys_before_the_terminal() -> Result<()> {
     };
     let listing = || files::Listing {
         path: "C:/demo".into(),
-        entries: ["docs", "folder", "link", "file one.txt", "last.txt"]
-            .map(|name| files::Entry {
-                name: name.into(),
-                dir: matches!(name, "docs" | "folder"),
-                link: name == "link",
-                size: 10,
-            })
-            .into(),
+        entries: [
+            "docs",
+            "folder",
+            "link",
+            "file one.txt",
+            "last.txt",
+            "报告.md",
+        ]
+        .map(|name| files::Entry {
+            name: name.into(),
+            dir: matches!(name, "docs" | "folder"),
+            link: name == "link",
+            size: 10,
+        })
+        .into(),
     };
     frame(&mut app, vec![]);
     frame(&mut app, vec![Input::Text("分析 @".into())]);
@@ -527,8 +535,10 @@ async fn attachment_picker_routes_keys_before_the_terminal() -> Result<()> {
     frame(&mut app, press(Key::ArrowUp));
     frame(&mut app, press(Key::ArrowDown));
     frame(&mut app, press(Key::ArrowDown));
+    frame(&mut app, vec![Input::Text("OLD".into())]);
     frame(&mut app, press(Key::ArrowRight));
     assert!(app.sess.working);
+    assert_eq!(app.sess.term.line, "分析 @");
     events
         .send(Event::Files(Change::Listed(
             files::Listing {
@@ -569,6 +579,27 @@ async fn attachment_picker_routes_keys_before_the_terminal() -> Result<()> {
     frame(&mut app, press(Key::Escape));
     assert!(!app.sess.term.picking && app.sess.dialog.is_none());
     assert_eq!(app.sess.term.refs.len(), 2);
+    frame(&mut app, vec![Input::Text("看 @".into())]);
+    frame(&mut app, vec![Input::Text("TXT".into())]);
+    frame(&mut app, press(Key::ArrowDown));
+    frame(&mut app, press(Key::Enter));
+    assert_eq!(app.sess.term.refs.last().unwrap(), "C:/demo/last.txt");
+    assert!(app.sess.term.line.ends_with("看 @C:/demo/last.txt "));
+    frame(&mut app, vec![Input::Text("@".into())]);
+    frame(&mut app, press(Key::Backspace));
+    assert!(!app.sess.term.picking);
+    app.sess.term.reset_line();
+    app.sess.term.line = "请分析谢谢".into();
+    app.sess.term.cursor_target = Some(3);
+    frame(&mut app, vec![Input::Text("@报错".into())]);
+    frame(&mut app, press(Key::Enter));
+    assert!(app.sess.term.picking && app.sess.term.refs.is_empty());
+    frame(&mut app, press(Key::Backspace));
+    let mut confirm = vec![Input::Text("告".into())];
+    confirm.extend(press(Key::Enter));
+    frame(&mut app, confirm);
+    assert_eq!(app.sess.term.refs, ["C:/demo/报告.md"]);
+    assert_eq!(app.sess.term.line, "请分析@C:/demo/报告.md 谢谢");
     let mut dirs = vec![];
     while let Ok(request) = requests.try_recv() {
         match request {

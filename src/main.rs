@@ -8,6 +8,7 @@ mod files;
 mod host;
 mod icons;
 mod local;
+mod local_stats;
 mod markdown;
 mod mcp;
 mod panels;
@@ -351,6 +352,7 @@ struct App {
     background: Vec<Session>,
     next_tab: u64,
     started: bool,
+    local_stats: Option<tokio::sync::watch::Receiver<Option<Stats>>>,
     search_active: bool,
     last: Instant,
     draft: Host,
@@ -377,6 +379,7 @@ impl App {
             background: vec![],
             next_tab: 0,
             started: false,
+            local_stats: None,
             search_active: false,
             last: Instant::now(),
             draft: {
@@ -435,6 +438,7 @@ impl App {
     fn start_local(&mut self) {
         if self.vault.is_some() && !self.started {
             self.started = true;
+            self.local_stats = local_stats::monitor();
             if !self.sess.has_tab() {
                 self.open_tab(None);
             }
@@ -525,6 +529,7 @@ impl App {
     }
     fn action(&mut self, act: Action) {
         match act {
+            Action::PickKey(key) => self.sess.picker_key(key),
             Action::Pick => {
                 if let Some(l) = &self.sess.files {
                     self.sess.picker = Some(
@@ -628,6 +633,9 @@ impl eframe::App for App {
             }
             self.unlock_ui(ui);
             return;
+        }
+        if self.sess.local.is_some() && self.sess.conn.is_none() {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         if self.sessions().any(|s| s.conn.is_some()) {
             ui.ctx().request_repaint_after(Duration::from_millis(32))

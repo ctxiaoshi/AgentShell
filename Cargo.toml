@@ -35,9 +35,10 @@ percent-encoding = "2"
 regex = "1"
 resvg = { version = "0.47", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
+sysinfo = { version = "0.38", default-features = false, features = ["system", "disk", "network"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version="0.61", features=["Win32_UI_WindowsAndMessaging","Win32_Foundation"] }
+windows-sys = { version="0.61", features=["Win32_UI_WindowsAndMessaging","Win32_Foundation","Win32_System_Performance","Win32_Globalization"] }
 winit = { version = "0.30.13", default-features = false }
 
 [profile.dev]

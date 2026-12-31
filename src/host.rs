@@ -8,6 +8,59 @@ pub struct Form {
     error: String,
 }
 
+// SSH uses the fields below. The local choice has no credentials or saved host.
+pub(super) fn connection_type(ui: &mut Ui) -> bool {
+    let width = (ui.available_width() - 4.) / 2.;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        let mut local = false;
+        for (icon, label, ssh) in [
+            ("server", "SSH 主机", true),
+            ("terminal", "本地终端", false),
+        ] {
+            let color = if ssh { ACCENT } else { INK };
+            let text = ui.painter().layout_no_wrap(
+                label.into(),
+                TextStyle::Button.resolve(ui.style()),
+                color,
+            );
+            let (rect, r) = ui.allocate_exact_size(
+                vec2(width, 34.),
+                if ssh { Sense::hover() } else { Sense::click() },
+            );
+            let fill = if ssh {
+                SELECTED
+            } else if r.hovered() {
+                BORDER
+            } else {
+                icons::HEADER_FILL
+            };
+            ui.painter().rect_filled(rect, 5., fill);
+            let x = rect.center().x - (text.size().x + 23.) / 2.;
+            icons::draw(
+                ui.painter(),
+                icon,
+                pos2(x + 8., rect.center().y),
+                16.,
+                color,
+            );
+            ui.painter().galley(
+                pos2(x + 23., rect.center().y - text.size().y / 2.),
+                text,
+                color,
+            );
+            if !ssh {
+                local = r
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("打开本地终端  Ctrl+Shift+T")
+                    .clicked();
+            }
+        }
+        local
+    })
+    .inner
+}
+
 pub fn form(index: Option<usize>, host: Host) -> Dialog {
     let auth = if !host.certificate.is_empty() {
         2
@@ -197,12 +250,16 @@ impl Form {
         let id = Id::unique("host-form");
         let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let mut save = None;
+        let mut local = false;
         let new = self.index.is_none();
         dialogs::window(ctx, id, 22).show(ctx, |ui| {
             ui.set_width(474.);
             close |= dialogs::heading(ui, "server", if new { "新建主机" } else { "编辑主机" });
+            if new {
+                local = connection_type(ui);
+            }
             ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 232.).max(200.))
+                .max_height((ctx.content_rect().height() - if new { 266. } else { 232. }).max(200.))
                 .show(ui, |ui| {
                     ui.set_width(474.);
                     self.fields(ui);
@@ -254,6 +311,13 @@ impl Form {
                 },
             );
         });
+        if local && !close {
+            ctx.memory_mut(|m| m.stop_text_input());
+            app.search_active = false;
+            app.open_tab(None);
+            ctx.request_repaint();
+            return true;
+        }
         if let Some(connect) = save {
             let Some(port) = self.port.trim().parse::<u16>().ok().filter(|p| *p > 0) else {
                 self.error = "端口应为 1 到 65535 之间的整数".into();
@@ -340,4 +404,54 @@ fn auth_switch_restores_form_height() {
         assert_eq!(sizes[1], sizes[3], "{sizes:?}");
         assert_eq!(sizes[0], sizes[4], "{sizes:?}");
     }
+}
+
+#[tokio::test]
+async fn local_choice_bypasses_ssh_and_opens_a_closable_tab() {
+    let ctx = Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().join("config.json"));
+    app.sess.dialog = Some(form(None, Host::default()));
+    let mut pos = Pos2::ZERO;
+    for pass in 0..4 {
+        let events = if pass >= 2 {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: pass == 2,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        } else {
+            vec![]
+        };
+        let mut out = ctx.run_ui(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(990., 660.))),
+                ..Default::default()
+            },
+            |_| app.modal(&ctx),
+        );
+        if pass == 1 {
+            pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == "本地终端" => {
+                        Some(t.pos + 0.5 * t.galley.size())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+        }
+        out.textures_delta.clear();
+    }
+    assert!(app.sess.local.is_some() && app.sess.conn.is_some() && app.sess.dialog.is_none());
+    assert!(app.vault.as_ref().unwrap().config.hosts.is_empty());
+    app.close_tab(app.sess.tab);
+    assert!(!app.sess.has_tab());
 }

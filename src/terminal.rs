@@ -171,7 +171,8 @@ pub struct Terminal {
     running: Option<Run>,
     offer: Option<(bool, ResultTx)>,
     pub size: f32,
-    pub mention: usize,
+    // Byte range of the active @ and its query, excluding any text after the caret.
+    mention: std::ops::Range<usize>,
     pub cursor_target: Option<usize>,
     pub line: String,
     pub refs: Vec<String>,
@@ -189,6 +190,7 @@ pub struct Terminal {
 pub enum Action {
     Submit(Route),
     Pick,
+    PickKey(Key),
 }
 
 fn color(c: Color, default: Color32) -> Color32 {
@@ -350,7 +352,7 @@ impl Default for Terminal {
             dirty: true,
             running: None,
             offer: None,
-            mention: 0,
+            mention: 0..0,
             cursor_target: None,
             vt: Parser::new_with_callbacks(30, 90, 1500, Default::default()),
             cwd: None,
@@ -482,8 +484,15 @@ impl Terminal {
         self.vt.screen_mut().set_size(rows, cols);
         self.dirty = true;
     }
-    pub fn picker_accepts_keys(&self) -> bool {
-        self.picking && !self.composing && !self.direct()
+    pub fn mention_filter(&self) -> Option<&str> {
+        self.line.get(self.mention.clone())?.strip_prefix('@')
+    }
+    pub fn replace_mention(&mut self, text: &str) {
+        let start = self.mention.start;
+        self.line.replace_range(self.mention.clone(), text);
+        self.mention.end = start + text.len();
+        self.cursor_target = Some(self.line[..self.mention.end].chars().count());
+        self.focus = true;
     }
     pub fn dimensions(&self) -> (u16, u16) {
         self.vt.screen().size()
@@ -1350,7 +1359,26 @@ impl Terminal {
         if !active {
             child.disable()
         }
+        // Consume navigation before TextEdit, but resolve the choice after any
+        // text typed in this same frame has been applied.
+        let picker_key = if active && self.picking && !self.composing {
+            ui.input_mut(|i| {
+                [
+                    Key::Escape,
+                    Key::ArrowLeft,
+                    Key::ArrowRight,
+                    Key::ArrowUp,
+                    Key::ArrowDown,
+                    Key::Enter,
+                ]
+                .into_iter()
+                .find(|k| i.consume_key(Modifiers::NONE, *k))
+            })
+        } else {
+            None
+        };
         let before = self.line.matches('@').count();
+        let suffix_len = self.line.len().saturating_sub(self.mention.end);
         if let Some(index) = self.cursor_target.take() {
             let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
             state
@@ -1385,25 +1413,32 @@ impl Terminal {
         if focused && out.response.changed() {
             self.line.retain(|c| !c.is_control());
             self.refs.retain(|p| self.line.contains(&format!("@{p}")));
+            let end = out.cursor_range.map_or(self.line.len(), |cur| {
+                self.line
+                    .char_indices()
+                    .nth(cur.primary.index.into())
+                    .map_or(self.line.len(), |p| p.0)
+            });
             if self.line.matches('@').count() > before
                 && !ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_))))
+                && let Some(n) = self.line[..end].rfind('@')
             {
-                let end = out.cursor_range.map_or(self.line.len(), |cur| {
-                    self.line
-                        .char_indices()
-                        .nth(cur.primary.index.into())
-                        .map_or(self.line.len(), |p| p.0)
-                });
-                if let Some(n) = self.line[..end].rfind('@') {
-                    self.mention = n;
-                    self.paths.reset();
-                    self.picking = true;
-                    return Some(Action::Pick);
-                }
+                self.mention = n..end;
+                self.paths.reset();
+                self.picking = true;
+                return Some(Action::Pick);
             }
-            if !self.line.contains('@') {
-                self.picking = false;
+            if self.picking {
+                self.mention.end = self.line.len().saturating_sub(suffix_len);
+                self.picking = end > self.mention.start
+                    && end <= self.mention.end
+                    && self.mention_filter().is_some();
             }
+        }
+        if self.picking
+            && let Some(key) = picker_key
+        {
+            return Some(Action::PickKey(key));
         }
         if active && !self.composing && !self.picking {
             if focused
