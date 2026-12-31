@@ -306,7 +306,7 @@ impl Session {
                 Message::Files(event) => {
                     self.working = false;
                     match event {
-                        Change::Listed(l, true) => self.picker = Some(l.into()),
+                        Change::Listed(l, true) => self.picker_loaded(l),
                         Change::Listed(l, false) => {
                             self.path = l.path.clone();
                             self.address.reset();

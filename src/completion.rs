@@ -314,7 +314,7 @@ impl Completer {
         }
         None
     }
-    pub fn popup(&mut self, ui: &Ui, mut pos: Pos2) -> Option<Pick> {
+    pub fn popup(&mut self, ui: &Ui, pos: Pos2) -> Option<Pick> {
         let ctx = ui.ctx();
         if self.matches.is_empty() {
             return None;
@@ -322,18 +322,8 @@ impl Completer {
         let terminal = self.query.as_ref()?.terminal;
         let width = if terminal { 300. } else { 238. };
         const ROW: f32 = 28.;
-        const INSET: f32 = 12.; // Two 5-point margins and a 1-point border.
         let rows = self.matches.len().min(if terminal { 7 } else { 12 });
-        let bounds = ctx.content_rect();
-        let below = bounds.bottom() - pos.y - INSET - 4.;
-        let above = pos.y - 32. - bounds.top() - INSET - 4.;
-        let flip = below < ROW * rows as f32 && above > below;
-        let space = if flip { above } else { below };
-        let height = ROW * (space / ROW).floor().clamp(1., rows as f32);
-        if flip {
-            pos.y -= height + INSET + 32.;
-        }
-        pos.x = pos.x.min(bounds.right() - width - 22.);
+        let (pos, height) = popup_bounds(ctx, pos, width, ROW, rows);
         let mut picked = None;
         let area = Area::new(ui.scope_id().with(("paths", terminal)))
             .order(Order::Foreground)
@@ -401,6 +391,27 @@ impl Completer {
         }
         picked.and_then(|i| self.take(i, false))
     }
+}
+
+pub(super) fn popup_bounds(
+    ctx: &Context,
+    mut pos: Pos2,
+    width: f32,
+    row: f32,
+    rows: usize,
+) -> (Pos2, f32) {
+    const INSET: f32 = 12.; // Two 5-point margins and a 1-point border.
+    let bounds = ctx.content_rect();
+    let below = bounds.bottom() - pos.y - INSET - 4.;
+    let above = pos.y - 32. - bounds.top() - INSET - 4.;
+    let flip = below < row * rows as f32 && above > below;
+    let space = if flip { above } else { below };
+    let height = row * (space / row).floor().clamp(1., rows as f32);
+    if flip {
+        pos.y -= height + INSET + 32.;
+    }
+    pos.x = pos.x.min(bounds.right() - width - 22.);
+    (pos, height)
 }
 
 #[test]

@@ -494,22 +494,21 @@ async fn attachment_picker_routes_keys_before_the_terminal() -> Result<()> {
         );
         output.textures_delta.clear();
     };
-    let key = |key, modifiers| {
+    let press = |key| {
         vec![Input::Key {
             key,
-            modifiers,
+            modifiers: Modifiers::NONE,
             physical_key: None,
             pressed: true,
             repeat: false,
         }]
     };
-    let press = |k| key(k, Modifiers::NONE);
     let listing = || files::Listing {
         path: "C:/demo".into(),
-        entries: ["folder", "link", "file one.txt", "last.txt"]
+        entries: ["docs", "folder", "link", "file one.txt", "last.txt"]
             .map(|name| files::Entry {
                 name: name.into(),
-                dir: name == "folder",
+                dir: matches!(name, "docs" | "folder"),
                 link: name == "link",
                 size: 10,
             })
@@ -527,7 +526,8 @@ async fn attachment_picker_routes_keys_before_the_terminal() -> Result<()> {
     app.pump();
     frame(&mut app, press(Key::ArrowUp));
     frame(&mut app, press(Key::ArrowDown));
-    frame(&mut app, press(Key::Enter));
+    frame(&mut app, press(Key::ArrowDown));
+    frame(&mut app, press(Key::ArrowRight));
     assert!(app.sess.working);
     events
         .send(Event::Files(Change::Listed(
@@ -543,24 +543,27 @@ async fn attachment_picker_routes_keys_before_the_terminal() -> Result<()> {
     frame(&mut app, press(Key::ArrowUp));
     frame(&mut app, press(Key::Enter));
     assert!(app.sess.term.picking && app.sess.term.refs.is_empty());
-    frame(&mut app, key(Key::ArrowUp, Modifiers::ALT));
+    frame(&mut app, press(Key::ArrowLeft));
     assert!(app.sess.working);
     events
         .send(Event::Files(Change::Listed(listing(), true)))
         .await
         .unwrap();
     app.pump();
+    // Returning highlights "folder" again. Down skips the symlink and Right
+    // on a regular file leaves the draft and cursor untouched.
     frame(&mut app, press(Key::ArrowDown));
-    frame(&mut app, press(Key::ArrowDown));
+    frame(&mut app, press(Key::ArrowRight));
+    assert!(!app.sess.working && app.sess.term.picking);
     frame(&mut app, press(Key::Enter));
     assert_eq!(app.sess.term.refs, ["C:/demo/file one.txt"]);
     assert!(!app.sess.term.picking);
     app.sess.files = Some(listing());
     frame(&mut app, vec![Input::Text("和 @".into())]);
-    frame(&mut app, key(Key::Enter, Modifiers::CTRL));
+    frame(&mut app, press(Key::Enter));
     assert_eq!(
         app.sess.term.line,
-        "分析 @C:/demo/file one.txt 和 @C:/demo "
+        "分析 @C:/demo/file one.txt 和 @C:/demo/docs "
     );
     frame(&mut app, vec![Input::Text("@".into())]);
     frame(&mut app, press(Key::Escape));

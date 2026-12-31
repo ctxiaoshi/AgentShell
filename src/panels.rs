@@ -59,28 +59,26 @@ fn file_row(ui: &mut Ui, e: &Entry, mode: FileRow) -> (Response, bool) {
     }
     let y = area.center().y;
     icons::draw(pen, glyph, pos2(area.left() + 13., y), 16., color);
-    let tail = if e.dir {
-        if matches!(mode, FileRow::Pick { .. }) {
-            "进入".into()
-        } else {
-            "›".into()
-        }
+    let name_right = if matches!(mode, FileRow::Browse { .. }) {
+        let tail = if e.dir { "›".into() } else { size(e.size) };
+        let right = area.right() - if allow_download { 31. } else { 8. };
+        pen.text(
+            pos2(right, y),
+            Align2::RIGHT_CENTER,
+            tail,
+            FontId::proportional(12.),
+            MUTED,
+        )
+        .left()
+            - 5.
     } else {
-        size(e.size)
+        area.right() - 6.
     };
-    let right = area.right() - if allow_download { 31. } else { 8. };
-    let l = pen.text(
-        pos2(right, y),
-        Align2::RIGHT_CENTER,
-        tail,
-        FontId::proportional(12.),
-        MUTED,
-    );
     let clip = area.intersect(Rect::from_min_max(
         area.min,
-        pos2(l.left() - 5., area.bottom()),
+        pos2(name_right, area.bottom()),
     ));
-    pen.with_clip_rect(clip).text(
+    let name = pen.with_clip_rect(clip).text(
         pos2(area.left() + 29., y),
         Align2::LEFT_CENTER,
         &e.name,
@@ -101,12 +99,17 @@ fn file_row(ui: &mut Ui, e: &Entry, mode: FileRow) -> (Response, bool) {
     } else {
         false
     };
-    (response.on_hover_text(&e.name), extra)
+    let response = if name.right() > clip.right() || matches!(mode, FileRow::Browse { .. }) {
+        response.on_hover_text(&e.name)
+    } else {
+        response
+    };
+    (response, extra)
 }
 
 pub(super) struct AttachmentPicker {
     listing: Listing,
-    selected: Option<usize>,
+    selected: usize,
     reveal: bool,
 }
 impl From<Listing> for AttachmentPicker {
@@ -114,12 +117,31 @@ impl From<Listing> for AttachmentPicker {
         listing.entries.retain(|e| !e.link);
         Self {
             listing,
-            selected: None,
-            reveal: false,
+            selected: 0,
+            reveal: true,
         }
     }
 }
 impl Session {
+    pub(super) fn picker_loaded(&mut self, listing: Listing) {
+        if !self.term.picking {
+            return;
+        }
+        let mut next = AttachmentPicker::from(listing);
+        if let Some(old) = &self.picker
+            && parent(&old.listing.path) == next.listing.path
+            && let Some((_, child)) = old.listing.path.rsplit_once('/')
+            && let Some(i) = next
+                .listing
+                .entries
+                .iter()
+                .position(|e| e.dir && e.name == child)
+        {
+            next.selected = i;
+        }
+        self.picker = Some(next);
+    }
+
     fn close_picker(&mut self) {
         self.term.picking = false;
         self.term.focus = true;
@@ -145,13 +167,13 @@ impl Session {
         if !self.term.picker_accepts_keys() {
             return;
         }
-        let key = |mods, k| ctx.input_mut(|i| i.consume_key(mods, k));
-        let cancel = key(Modifiers::NONE, Key::Escape);
-        let parent_dir = key(Modifiers::ALT, Key::ArrowUp);
-        let up = key(Modifiers::NONE, Key::ArrowUp);
-        let down = key(Modifiers::NONE, Key::ArrowDown);
-        let directory = key(Modifiers::CTRL, Key::Enter);
-        let enter = key(Modifiers::NONE, Key::Enter);
+        let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+        let cancel = key(Key::Escape);
+        let left = key(Key::ArrowLeft);
+        let right = key(Key::ArrowRight);
+        let up = key(Key::ArrowUp);
+        let down = key(Key::ArrowDown);
+        let enter = key(Key::Enter);
         if cancel {
             self.close_picker();
             return;
@@ -165,26 +187,25 @@ impl Session {
         let l = &picker.listing;
         let n = l.entries.len();
         if n > 0 && (up || down) {
-            picker.selected = Some(if up {
-                (picker.selected.unwrap_or(0) + n - 1) % n
+            picker.selected = if up {
+                (picker.selected + n - 1) % n
             } else {
-                picker.selected.map_or(0, |i| (i + 1) % n)
-            });
+                (picker.selected + 1) % n
+            };
             picker.reveal = true;
         }
-        if parent_dir {
+        if left {
             let path = parent(&l.path);
-            self.job(Job::List(path, true));
-        } else if directory {
-            let path = l.path.clone();
-            self.attach_path(path);
-        } else if enter && let Some(index) = picker.selected {
-            let e = &l.entries[index];
-            let path = join(&l.path, &e.name);
-            if e.dir {
+            if path != l.path {
                 self.job(Job::List(path, true));
-            } else {
+            }
+        } else if let Some(e) = l.entries.get(picker.selected) {
+            if enter {
+                let path = join(&l.path, &e.name);
                 self.attach_path(path);
+            } else if right && e.dir {
+                let path = join(&l.path, &e.name);
+                self.job(Job::List(path, true));
             }
         }
     }
@@ -1077,71 +1098,65 @@ impl App {
         };
         let l = &picker.listing;
         let reveal = std::mem::take(&mut picker.reveal);
-        let mut cancel = false;
         let mut add = None;
         let mut go = None;
-        let mut pos = self.sess.term.anchor;
-        if pos.y > ctx.content_rect().bottom() - 365. {
-            pos.y -= 370.
-        }
-        Area::new(Id::unique(("picker", self.sess.tab)))
+        const WIDTH: f32 = 315.;
+        let (pos, height) = completion::popup_bounds(
+            ctx,
+            self.sess.term.anchor,
+            WIDTH,
+            30.,
+            l.entries.len().clamp(1, 8),
+        );
+        let area = Area::new(Id::unique(("picker", self.sess.tab)))
             .order(Order::Foreground)
+            .movable(false)
             .fixed_pos(pos)
+            .fade_in(false)
             .show(ctx, |ui| {
                 Frame::popup(ui.style())
                     .fill(PANEL)
                     .stroke(Stroke::new(1., BORDER))
-                    .corner_radius(10.)
-                    .inner_margin(14)
+                    .corner_radius(7.)
+                    .inner_margin(5)
                     .show(ui, |ui| {
-                        ui.set_width(315.);
-                        if dialogs::heading(ui, "folder", "引用文件或目录") {
-                            cancel = true;
-                        }
-                        ui.horizontal(|ui| {
-                            if tool(ui, "arrow-up", "上级目录  Alt+↑") {
-                                go = Some(parent(&l.path));
-                            }
-                            ui.add(Label::new(RichText::new(&l.path).monospace()).truncate())
-                                .on_hover_text(&l.path);
-                        });
+                        ui.set_width(WIDTH);
+                        ui.set_height(height);
+                        ui.spacing_mut().item_spacing.y = 0.;
                         ScrollArea::vertical()
-                            .max_height(164.)
+                            .min_scrolled_height(30.)
                             .id_salt(&l.path)
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 0.;
-                                if l.entries.is_empty() {
-                                    ui.weak("此目录没有可选条目");
+                                if l.entries.is_empty() && parent(&l.path) != l.path {
+                                    let back = Entry {
+                                        name: "..".into(),
+                                        dir: true,
+                                        link: false,
+                                        size: 0,
+                                    };
+                                    if file_row(ui, &back, FileRow::Pick { selected: false })
+                                        .0
+                                        .clicked()
+                                    {
+                                        go = Some(parent(&l.path));
+                                    }
                                 }
                                 for (i, e) in l.entries.iter().enumerate() {
-                                    let selected = picker.selected == Some(i);
+                                    let selected = picker.selected == i;
                                     let (row, _) = file_row(ui, e, FileRow::Pick { selected });
                                     if selected && reveal {
                                         row.scroll_to_me(None);
                                     }
                                     if row.clicked() {
-                                        let p = join(&l.path, &e.name);
-                                        if e.dir { go = Some(p) } else { add = Some(p) }
+                                        add = Some(join(&l.path, &e.name));
+                                    } else if e.dir && row.secondary_clicked() {
+                                        go = Some(join(&l.path, &e.name));
                                     }
                                 }
                             });
-                        ui.separator();
-                        ui.label(
-                            RichText::new("↑↓ 选择    Enter 打开或引用    Ctrl+Enter 引用此目录")
-                                .size(12.)
-                                .color(MUTED),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if primary(ui, "引用此目录") {
-                                add = Some(l.path.clone());
-                            }
-                            if ui.add_sized([76., 36.], Button::new("取消")).clicked() {
-                                cancel = true;
-                            }
-                        });
                     });
             });
-        if cancel {
+        if ctx.input(|i| i.pointer.primary_pressed()) && !area.response.contains_pointer() {
             self.sess.close_picker();
         } else if !self.sess.working {
             if let Some(p) = go {
@@ -1475,6 +1490,74 @@ fn drop_only_into_file_panel() {
         });
         out.textures_delta.clear();
     }
+}
+
+#[test]
+fn attachment_popup_only_draws_entry_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().join("config.json"));
+    let ctx = Context::default();
+    app.sess.term.picking = true;
+    app.sess.term.anchor = pos2(100., 520.);
+    app.sess.picker_loaded(Listing {
+        path: "/project".into(),
+        entries: ["src", "main.rs"]
+            .map(|name| Entry {
+                name: name.into(),
+                dir: name == "src",
+                size: 123,
+                link: false,
+            })
+            .into(),
+    });
+    let draw = |app: &mut App| {
+        let mut labels = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 550.))),
+                    ..Default::default()
+                },
+                |ui| app.picker(ui.ctx()),
+            );
+            out.textures_delta.clear();
+            labels.clear();
+            for shape in out.shapes {
+                if let epaint::Shape::Text(text) = shape.shape {
+                    labels.push(text.galley.job.text.clone());
+                }
+            }
+        }
+        let rect = ctx
+            .memory(|m| m.area_rect(Id::unique(("picker", app.sess.tab))))
+            .unwrap();
+        (labels, rect)
+    };
+    let (labels, rect) = draw(&mut app);
+    assert_eq!(labels, ["src", "main.rs"]);
+    assert!(
+        rect.bottom() < app.sess.term.anchor.y && rect.height() <= 74.,
+        "{rect:?}"
+    );
+    let mut height = |count| {
+        app.sess.picker_loaded(Listing {
+            path: "/project".into(),
+            entries: (0..count)
+                .map(|i| Entry {
+                    name: format!("file-{i}"),
+                    dir: false,
+                    size: 0,
+                    link: false,
+                })
+                .collect(),
+        });
+        draw(&mut app).1.height()
+    };
+    let max = height(8);
+    assert!((250. ..=254.).contains(&max), "{max}");
+    assert_eq!(height(40), max);
+    assert_eq!(height(2), rect.height());
+    assert!(height(1) < rect.height());
 }
 
 #[test]
