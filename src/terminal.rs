@@ -155,6 +155,17 @@ struct Echo {
     shell: crate::prompt::Prompt,
     metrics: crate::prompt::Metrics,
 }
+#[derive(Clone)]
+struct TabCompletion {
+    // The shell owns the edit buffer after Tab. Only the prompt is stable.
+    echo: Echo,
+    finishing: bool,
+}
+impl TabCompletion {
+    fn matches(&self, row: &str) -> bool {
+        row.starts_with(&self.echo.text[..self.echo.prefix])
+    }
+}
 struct ClearEcho {
     line: String,
     command: String,
@@ -191,6 +202,7 @@ pub struct Terminal {
     pub decoration: crate::prompt::Session,
     echoes: VecDeque<Echo>,
     echo_pending: bool,
+    completion: Option<TabCompletion>,
     clear_echo: Option<ClearEcho>,
     parts: VecDeque<Part>,
     streaming: bool,
@@ -431,6 +443,7 @@ impl Default for Terminal {
             decoration: Default::default(),
             echoes: Default::default(),
             echo_pending: false,
+            completion: None,
             clear_echo: None,
             line: String::new(),
             refs: vec![],
@@ -451,11 +464,50 @@ impl Default for Terminal {
     }
 }
 impl Terminal {
+    // Readline can extend a word, print candidates and redraw the edited line
+    // in one packet. Capture the *actual* echo before LF can scroll it away.
+    fn process_output(&mut self, mut data: &[u8]) {
+        while let Some(tab) = &self.completion {
+            let Some(end) = data.iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            self.vt.process(&data[..end]);
+            let screen = self.vt.screen();
+            if screen.alternate_screen() || self.vt.callbacks().erased_history {
+                self.completion = None;
+                data = &data[end..];
+                break;
+            }
+            let last = screen.cursor_position().0;
+            let mut first = last;
+            while first > 0 && screen.row_wrapped(first - 1) {
+                first -= 1;
+            }
+            let text: String = screen
+                .rows(0, screen.size().1)
+                .skip(first.into())
+                .take(usize::from(last - first) + 1)
+                .collect();
+            let finishing = tab.finishing;
+            if tab.matches(&text) && text.len() <= tab.echo.prefix + 8192 {
+                self.remember_echo(Echo {
+                    text,
+                    ..tab.echo.clone()
+                });
+            }
+            self.vt.process(b"\n");
+            data = &data[end + 1..];
+            if finishing {
+                self.completion = None;
+            }
+        }
+        self.vt.process(data);
+    }
     pub fn output(&mut self, data: &[u8]) {
         self.selection.grid = None;
         self.paths.reset();
         let previous_cursor = self.vt.screen().cursor_position();
-        self.vt.process(data);
+        self.process_output(data);
         if std::mem::take(&mut self.vt.callbacks_mut().erased_history) {
             self.clear_history();
         }
@@ -469,6 +521,22 @@ impl Terminal {
             .nth(r.into())
             .unwrap_or_default();
         self.pending = !prompt(&row);
+        if let Some(tab) = &self.completion {
+            let full = s.rows(0, s.size().1).nth(r.into()).unwrap_or_default();
+            if s.alternate_screen() {
+                self.completion = None;
+            } else if tab.matches(&full) && full.len() > tab.echo.prefix {
+                // Home or a literal '#' at the end of a filename isn't a new prompt.
+                self.pending = true;
+                if full.len() >= tab.echo.text.len() || !tab.echo.text.starts_with(&full) {
+                    self.echo_pending = false;
+                }
+            } else if !self.pending && !tab.matches(&full) && !tab.echo.text.starts_with(&full) {
+                // The shell can redraw just the prompt in one packet, followed
+                // by the edit buffer in another. Keep the template across both.
+                self.completion = None;
+            }
+        }
         if !self.pending
             && !s.alternate_screen()
             && (previous_cursor != (r, c)
@@ -626,6 +694,7 @@ impl Terminal {
             .map(|(r, c)| format!("\x1b[{};{}R", r + 1, c + 1).into_bytes())
     }
     pub fn disconnected(&mut self) {
+        self.completion = None;
         self.executing = None;
         self.user_exit = false;
         self.clear_echo = None;
@@ -754,6 +823,7 @@ impl Terminal {
             parts: self.parts.clone(),
             echoes: self.echoes.clone(),
             echo_pending: self.echo_pending,
+            completion: self.completion.clone(),
             padding: self.padding,
             ..Default::default()
         };
@@ -860,6 +930,7 @@ impl Terminal {
         let keep = if self.offer.is_some() { 2 } else { 0 };
         self.parts.drain(..self.parts.len().saturating_sub(keep));
         self.echoes.clear();
+        self.completion = None;
         self.echo_pending = false;
         self.selection = Selection::default();
         self.dirty = true;
@@ -1106,25 +1177,31 @@ impl Terminal {
         self.pending = true;
     }
     fn record_prompt(&mut self, prefix: &str, command: &str, question: bool) -> bool {
-        let Some(shell) = crate::prompt::Prompt::parse(prefix) else {
+        self.completion = None;
+        let Some(echo) = self.make_echo(prefix, command, question) else {
             return false;
         };
-        if command.len() > 8192 {
-            return false;
-        }
+        self.remember_echo(echo);
+        true
+    }
+    fn remember_echo(&mut self, echo: Echo) {
         if self.echoes.len() == 1500 {
             self.echoes.pop_front();
         }
-        let col = self.vt.screen().cursor_position().1;
-        self.echoes.push_back(Echo {
+        self.echoes.push_back(echo);
+    }
+    fn make_echo(&self, prefix: &str, command: &str, question: bool) -> Option<Echo> {
+        if command.len() > 8192 {
+            return None;
+        }
+        Some(Echo {
             question,
             text: format!("{prefix}{command}"),
             prefix: prefix.len(),
-            col,
-            shell,
+            col: self.vt.screen().cursor_position().1,
+            shell: crate::prompt::Prompt::parse(prefix)?,
             metrics: self.decoration.metrics.clone(),
-        });
-        true
+        })
     }
     fn styled_prompt(&self) -> Option<crate::prompt::Prompt> {
         let s = self.vt.screen();
@@ -1227,6 +1304,10 @@ impl Terminal {
         let s = self.vt.screen();
         let (rows, cols) = s.size();
         let (cursor, _) = s.cursor_position();
+        let mut input_row = cursor;
+        while input_row > 0 && s.row_wrapped(input_row - 1) {
+            input_row -= 1;
+        }
         let mut layout = Vec::with_capacity(rows as usize);
         let mut top = bounds.top();
         let mut bottom = top;
@@ -1245,7 +1326,17 @@ impl Terminal {
             let mut col = 0;
             let mut prefix = 0;
             if !(s.alternate_screen() || current && live_prompt) {
-                let echo = if current && self.echo_pending && self.options.styled() {
+                let echo = if y == usize::from(input_row)
+                    && self.options.styled()
+                    && let Some(tab) = &self.completion
+                    && tab.matches(&row)
+                {
+                    Some(&tab.echo)
+                } else if current
+                    && self.echo_pending
+                    && self.completion.is_none()
+                    && self.options.styled()
+                {
                     self.echoes
                         .back()
                         .filter(|e| row.len() >= e.prefix && e.text.starts_with(&row))
@@ -1497,7 +1588,11 @@ impl Terminal {
             if y == r as usize
                 && self.echo_pending
                 && origin.prefix != 0
-                && let Some(echo) = self.echoes.back()
+                && let Some(echo) = self
+                    .completion
+                    .as_ref()
+                    .map(|tab| &tab.echo)
+                    .or_else(|| self.echoes.back())
                 && row.len() < echo.text.len()
             {
                 let job = self.commands.job(&echo.text[echo.prefix..], self.size);
@@ -1599,6 +1694,11 @@ impl Terminal {
                         }
                         if let Some(b) = raw_bytes(e, s.bracketed_paste()) {
                             self.running = None;
+                            if matches!(b.as_slice(), b"\r" | [3] | [4])
+                                && let Some(tab) = &mut self.completion
+                            {
+                                tab.finishing = true;
+                            }
                             let _ = tx.send(Request::Data(b));
                         }
                     }
@@ -1614,6 +1714,7 @@ impl Terminal {
             self.focus = false;
         }
         let focused = active && ui.memory(|m| m.has_focus(id));
+        let mut shell_tab = false;
         if focused {
             if !self.composing
                 && !self.picking
@@ -1651,11 +1752,7 @@ impl Terminal {
                     if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
                         self.recall((self.index + 1).min(self.history.len()));
                     }
-                    if i.consume_key(Modifiers::NONE, Key::Tab) {
-                        let _ = tx.send(Request::Data(format!("{}\t", self.line).into_bytes()));
-                        self.pending = true;
-                        self.reset_line();
-                    }
+                    shell_tab = i.consume_key(Modifiers::NONE, Key::Tab);
                 }
                 if i.consume_key(Modifiers::CTRL, Key::C)
                     || i.events.iter().any(|e| matches!(e, Event::Copy))
@@ -1768,6 +1865,25 @@ impl Terminal {
             && let Some(key) = picker_key
         {
             return Some(Action::PickKey(key));
+        }
+        // Local path suggestions consume Tab first. Only hand control to the
+        // shell after applying any text typed in this frame, without submitting.
+        if shell_tab && !self.picking {
+            if tx
+                .send(Request::Data(format!("{}\t", self.line).into_bytes()))
+                .is_ok()
+            {
+                self.completion =
+                    self.make_echo(&self.prompt_line(), &self.line, false)
+                        .map(|echo| TabCompletion {
+                            echo,
+                            finishing: false,
+                        });
+                self.echo_pending = self.completion.is_some();
+                self.pending = true;
+                self.reset_line();
+            }
+            return None;
         }
         if active && !self.composing && !self.picking {
             if focused
@@ -2212,23 +2328,111 @@ fn select_copy_paste_and_complete() {
         out.platform_output.commands
     );
     frame(&mut t, mouse(r, PointerButton::Secondary, false));
-    frame(&mut t, vec![Event::Paste("cat ./re".into())]);
-    assert_eq!(t.line, "cat ./re");
-    assert!(matches!(rx.try_recv(),Ok(Request::Suggest(dir,true)) if dir=="~/app/./"));
-    t.paths.receive(
-        "~/app/./".into(),
-        vec![crate::files::Entry {
-            name: "report $(a).txt".into(),
-            dir: false,
-            link: false,
-            size: 1,
-        }],
-    );
-    frame(&mut t, vec![]);
-    frame(&mut t, vec![key(Key::ArrowDown)]);
-    frame(&mut t, vec![key(Key::Enter)]);
-    assert_eq!(t.line, r"cat ./report\ \$\(a\).txt");
+    for accept in [Key::Enter, Key::Tab] {
+        t.reset_line();
+        frame(&mut t, vec![Event::Paste("cat ./re".into())]);
+        assert_eq!(t.line, "cat ./re");
+        assert!(matches!(rx.try_recv(),Ok(Request::Suggest(dir,true)) if dir=="~/app/./"));
+        t.paths.receive(
+            "~/app/./".into(),
+            vec![crate::files::Entry {
+                name: "report $(a).txt".into(),
+                dir: false,
+                link: false,
+                size: 1,
+            }],
+        );
+        frame(&mut t, vec![]);
+        frame(&mut t, vec![key(Key::ArrowDown)]);
+        frame(&mut t, vec![key(accept)]);
+        assert_eq!(t.line, r"cat ./report\ \$\(a\).txt");
+        assert!(!t.direct() && t.completion.is_none() && rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn shell_tab_keeps_the_theme_across_completion_redraw_and_scrollback() {
+    use crate::prompt::Style;
+    let ctx = Context::default();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut t = Terminal::default();
+    t.options.style = Style::Minimal;
+    let prompt = "root@VM-0-7-ubuntu:/var/app/nginx# ";
+    t.output(prompt.as_bytes());
+    let frame = |term: &mut Terminal, events| {
+        let mut out = ctx.run_ui(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(950., 400.))),
+                ..Default::default()
+            },
+            |ui| {
+                assert!(term.show(ui, &tx, true).is_none());
+            },
+        );
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter(|s| {
+                matches!(&s.shape,
+                    Shape::Text(t) if t.galley.job.text == "/var/app/nginx"
+                )
+            })
+            .count()
+    };
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    assert_eq!(frame(&mut t, vec![]), 1);
+    assert!(matches!(rx.try_recv(), Ok(Request::Resize(..))));
+    frame(&mut t, vec![Event::Text("vim con".into()), key(Key::Tab)]);
+    assert!(matches!(rx.try_recv(), Ok(Request::Data(b)) if b == b"vim con\t"));
+    assert!(t.direct() && t.history.is_empty() && t.activity().is_none());
+    assert_eq!(frame(&mut t, vec![]), 1);
+    t.output(b"vim conf.d/");
+    assert_eq!(frame(&mut t, vec![key(Key::Tab)]), 1);
+    assert!(matches!(rx.try_recv(), Ok(Request::Data(b)) if b == b"\t"));
+    t.output(b"\r\nai.cc-star.cn.conf  cs.cc-star.cn.conf\r\n");
+    t.output(prompt.as_bytes());
+    assert_eq!(frame(&mut t, vec![]), 2);
+    t.output(b"vim conf.d/");
+    assert_eq!(frame(&mut t, vec![]), 2);
+    t.output(format!("\r\na.conf  b.conf\r\n{prompt}vim conf.d/a.conf").as_bytes());
+    assert_eq!(frame(&mut t, vec![key(Key::Enter)]), 3);
+    assert!(matches!(rx.try_recv(), Ok(Request::Data(b)) if b == b"\r"));
     assert!(rx.try_recv().is_err());
+    t.output(format!("\r\n\x1b[?1049h{prompt}vim buffer").as_bytes());
+    assert_eq!(frame(&mut t, vec![]), 0);
+    t.output(format!("\x1b[?1049l{prompt}").as_bytes());
+    assert!(t.completion.is_none() && !t.direct());
+    assert_eq!(t.echoes.len(), 3);
+    for style in [Style::Minimal, Style::Powerline, Style::Starship] {
+        t.options.style = style;
+        assert_eq!(frame(&mut t, vec![]), 4);
+    }
+    let text = t.context(4096);
+    assert_eq!(text.matches("vim conf.d/").count(), 3);
+    assert!(text.contains("ai.cc-star.cn.conf  cs.cc-star.cn.conf"));
+    t.output("output\r\n".repeat(30).as_bytes());
+    t.output(prompt.as_bytes());
+    assert_eq!(frame(&mut t, vec![]), 4);
+    t.begin_question("test");
+    t.answer("done");
+    assert_eq!(frame(&mut t, vec![]), 5);
+    t.options.style = Style::Native;
+    assert_eq!(frame(&mut t, vec![]), 0);
+    t.options.style = Style::Minimal;
+    t.clear();
+    frame(&mut t, vec![Event::Text("vim".into()), key(Key::Tab)]);
+    t.output(b"vim conf.d/");
+    frame(&mut t, vec![Event::Copy]); // Ctrl+C without a selection
+    t.output(format!("^C\r\n{prompt}").as_bytes());
+    assert!(t.completion.is_none() && !t.direct());
+    assert_eq!(frame(&mut t, vec![]), 2);
 }
 
 #[test]
