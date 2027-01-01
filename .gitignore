@@ -1,4 +1,5 @@
 /target/
+/dist/
 /AgentShell.exe
 /vault.json
 .env

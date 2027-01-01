@@ -1,0 +1,110 @@
+name: Release AgentShell
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows-x64, runner: windows-2022 }
+          - { platform: linux-x64, runner: ubuntu-22.04 }
+          - { platform: linux-arm64, runner: ubuntu-22.04-arm }
+          - { platform: macos-arm64, runner: macos-15 }
+          - { platform: macos-x64, runner: macos-15-intel }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check version and select Rust
+        shell: bash
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
+          rustup toolchain install 1.96.0 --profile minimal --no-self-update
+          rustc +1.96.0 -vV
+      - name: Install Linux desktop development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libx11-dev libgl1-mesa-dev
+      - run: cargo +1.96.0 build --locked --release
+      - name: Verify and package executable
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            python .github/package.py
+          else
+            python3 .github/package.py
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-${{ matrix.platform }}
+          path: dist/AgentShell-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  publish:
+    name: Publish verified packages
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Publish release with checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test -s "AgentShell-$GITHUB_REF_NAME-windows-x64.exe"
+          sha256sum AgentShell-* > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          {
+            echo 'Rust 原生桌面终端，支持本地 Shell、SSH 多标签会话、SFTP 文件管理、内联 AI 和 MCP。'
+            echo
+            echo '### 下载与运行'
+            echo
+            for asset in AgentShell-*; do
+              case "$asset" in
+                *windows-x64.exe) label="Windows x64" ;;
+                *linux-x64.tar.gz) label="Linux x64" ;;
+                *linux-arm64.tar.gz) label="Linux ARM64" ;;
+                *macos-arm64.zip) label="macOS Apple 芯片" ;;
+                *macos-x64.zip) label="macOS Intel" ;;
+                *) exit 1 ;;
+              esac
+              echo "- [$label]($GITHUB_SERVER_URL/$GH_REPO/releases/download/$GITHUB_REF_NAME/$asset)"
+            done
+            echo
+            echo 'Windows 下载 EXE 后直接运行，程序未做代码签名。'
+            if compgen -G '*linux-*.tar.gz' >/dev/null; then
+              echo
+              echo 'Linux 解压后运行 AgentShell。需要图形桌面和 OpenGL，建议安装 Noto CJK 中文字体。'
+            fi
+            if compgen -G '*macos-*.zip' >/dev/null; then
+              echo
+              echo 'macOS 解压后获得 AgentShell.app。仅使用本地临时签名，未经 Apple 开发者签名和公证。'
+            fi
+            echo
+            echo "校验文件见 [SHA256SUMS.txt]($GITHUB_SERVER_URL/$GH_REPO/releases/download/$GITHUB_REF_NAME/SHA256SUMS.txt)。[使用说明]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_REF_NAME/README.md)"
+          } > ../notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "AgentShell $GITHUB_REF_NAME" --notes-file ../notes.md AgentShell-* SHA256SUMS.txt

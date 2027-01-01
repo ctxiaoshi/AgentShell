@@ -1,12 +1,14 @@
 # AgentShell
 
-Rust 原生本地与 SSH 终端。界面采用 egui / eframe，终端使用 VT100 解析，本地会话使用 portable-pty，远程连接采用 russh 和 russh-sftp。已在 Windows 上编译。
+Rust 原生本地与 SSH 终端。界面采用 egui / eframe，终端使用 VT100 解析，本地会话使用 portable-pty，远程连接采用 russh 和 russh-sftp。
+
+[下载最新版本](https://github.com/ctxiaoshi/AgentShell/releases/latest) · [所有版本](https://github.com/ctxiaoshi/AgentShell/releases)
 
 ![AgentShell 窗口，使用本地示例数据](docs/connected.png)
 
 ## 快速开始
 
-1. [从源码构建](#构建和测试)后，双击生成的 AgentShell.exe，启动或首次解锁后直接进入本地终端，无须先添加主机。建议先在右上角「设置」中设置主密码，再添加主机。
+1. 在 [Releases](https://github.com/ctxiaoshi/AgentShell/releases/latest) 中下载对应系统和处理器架构的版本，或[从源码构建](#构建和测试)。Windows 直接运行 EXE，Linux 解压后运行 `AgentShell`，macOS 解压后打开 `AgentShell.app`。启动或首次解锁后直接进入本地终端，无须先添加主机。建议先在右上角「设置」中设置主密码，再添加主机。
 2. 添加主机，填写地址、端口和用户名。可选密码、私钥或 OpenSSH 用户证书。证书登录需要本地用户证书（一般以 -cert.pub 结尾）、对应的 SSH 私钥及可选的私钥口令。证书和私钥仅保存路径，请保留原文件。点「保存并连接」，或在左侧选择已保存主机。右键可编辑和删除。首次连接可在「确认 SSH 主机指纹」中复制完整指纹。请通过可信渠道核对 SHA-256 指纹，确认一致后再点「信任并连接」。指纹变化时客户端会拒绝连接。确认服务器已合法更换密钥后可删除旧记录并重新添加。
 3. 在提示符后输入命令，方向键查看输入历史，滚轮回看。在「设置 → 终端显示」中可预览并调节终端字号（10–28，默认 14）。模型 Markdown 正文、标题、代码和待执行命令始终比终端小一号，默认为 13。终端会自动识别常见提示符，在交互程序中直接传递按键。右上角的下拉框仅用于切换模型命令权限，选择「手动」「自动」或「完全控制」后自动保存，适用于所有主机。有路径候选时，Tab 在本地补全。没有候选时，终端把当前行和 Tab 交给当前 Shell。
 4. 「文件管理」、锁定和设置与 AI 命令权限位于同一行。单击「文件管理」展开右侧面板，再次单击或用面板的关闭按钮收起。窗口较窄时只显示图标。左侧「主机列表」标题旁的加号可添加主机，旁边的折叠按钮可收起列表。在终端左上角可重新展开列表。
@@ -165,9 +167,11 @@ Rust 原生本地与 SSH 终端。界面采用 egui / eframe，终端使用 VT10
 
 ## 构建和测试
 
-使用 Rust stable 和 Windows MSVC 构建工具及 Windows SDK。
+使用 Rust 1.96.0 和对应平台的原生工具链。Windows 需要 MSVC 构建工具和 Windows SDK，macOS 需要 Xcode 命令行工具。Linux 构建依赖可参考[发布工作流](.github/workflows/release.yml)，桌面环境建议安装 Noto CJK 中文字体。
 
     cargo test --locked
     cargo build --release --locked
 
-构建结果在 target/release/agentshell.exe。
+构建结果在 `target/release/agentshell.exe`（Windows）或 `target/release/agentshell`（Linux 和 macOS）。
+
+推送与 Cargo.toml 版本匹配的 `v主版本.次版本.修订号` 标签会触发 GitHub Actions 发布。Windows x64 为必需产物，其余平台构建成功后随同发布。每次发布附带 `SHA256SUMS.txt`。
