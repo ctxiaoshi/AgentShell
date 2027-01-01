@@ -20,8 +20,8 @@ async fn local_interactive_session() -> anyhow::Result<()> {
             }
             assert!(
                 app.sess.conn.is_some() && Instant::now() < until,
-                "local terminal stopped or timed out: {} / {:?}",
-                app.sess.notice,
+                "local terminal stopped or timed out: {:?} / {:?}",
+                app.sess.notices,
                 app.sess.term.context(320)
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -123,7 +123,7 @@ async fn local_interactive_session() -> anyhow::Result<()> {
     app.sess.term.line = "exit".into();
     app.action(Action::Submit(Route::Shell));
     wait(&mut app, |s| s.conn.is_none()).await;
-    app.close_tab(id);
+    assert!(!app.sess.has_tab() && app.sess.notices.is_empty());
     app.start_local();
     assert!(!app.sess.has_tab());
     Ok(())

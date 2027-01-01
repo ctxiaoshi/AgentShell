@@ -5,7 +5,6 @@ pub struct Form {
     host: Host,
     port: String,
     auth: usize,
-    error: String,
 }
 
 // SSH uses the fields below. The local choice has no credentials or saved host.
@@ -74,7 +73,6 @@ pub fn form(index: Option<usize>, host: Host) -> Dialog {
         auth,
         port: host.port.to_string(),
         host,
-        error: String::new(),
     }))
 }
 
@@ -124,7 +122,6 @@ impl App {
             self.close_host_tabs(i);
         }
         self.filter.clear();
-        self.sess.notice.clear();
         Ok(i)
     }
 }
@@ -218,7 +215,6 @@ impl Form {
                                 h.password.zeroize();
                             }
                             self.auth = i;
-                            self.error.clear();
                             ui.ctx().request_discard("recenter the resized host form");
                         }
                     }
@@ -272,9 +268,7 @@ impl Form {
                     15.,
                     MUTED,
                 );
-                let (txt, color) = if !self.error.is_empty() {
-                    (self.error.as_str(), WARN)
-                } else if protected {
+                let (txt, color) = if protected {
                     ("主密码保护已开启", MUTED)
                 } else {
                     ("未启用主密码，凭据将以明文保存", MUTED)
@@ -320,7 +314,7 @@ impl Form {
         }
         if let Some(connect) = save {
             let Some(port) = self.port.trim().parse::<u16>().ok().filter(|p| *p > 0) else {
-                self.error = "端口应为 1 到 65535 之间的整数".into();
+                app.sess.warn("端口应为 1 到 65535 之间的整数");
                 return false;
             };
             self.host.port = port;
@@ -331,7 +325,7 @@ impl Form {
                     }
                     close = true;
                 }
-                Err(e) => self.error = e.to_string(),
+                Err(e) => app.sess.warn(e.to_string()),
             }
         }
         close

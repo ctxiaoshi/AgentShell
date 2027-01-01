@@ -466,21 +466,11 @@ impl App {
                         ui.add(Label::new(RichText::new(path).color(MUTED)).truncate())
                             .on_hover_text(path);
                     }
-                    if s.working {
+                    if s.working && s.transfer.is_none() {
                         ui.spinner();
                     }
                 });
             });
-        if !self.sess.notice.is_empty() && self.sess.dialog.is_none() {
-            Panel::bottom("notice").frame(frame()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("×").clicked() {
-                        self.sess.notice.clear()
-                    }
-                    ui.add(Label::new(RichText::new(&self.sess.notice).color(WARN)).wrap());
-                });
-            });
-        }
         if self.hide_hosts {
             self.search_active = false;
         }
@@ -529,7 +519,6 @@ impl App {
                 TabAction::Disconnect(i) => {
                     if let Some(s) = self.session_mut(i) {
                         s.disconnected();
-                        s.notice.clear();
                     }
                 }
                 TabAction::Close(i) => self.sess.dialog = Some(Dialog::CloseTab(i)),
@@ -647,7 +636,6 @@ impl App {
                     }
                     menu_divider(ui);
                     if menu_item(ui, "trash", "删除主机", !connected) {
-                        self.sess.notice.clear();
                         self.sess.dialog = Some(Dialog::Delete(idx));
                     }
                 });
@@ -683,7 +671,6 @@ impl App {
                     self.sess.ready && !self.sess.working && self.sess.open_requested.is_none(),
                     |ui| {
                         if header_tool(ui, "folder-plus", "新建文件夹") {
-                            self.sess.notice.clear();
                             self.sess.dialog = Some(Dialog::Folder(String::new()))
                         }
                         if !local
@@ -858,7 +845,7 @@ impl App {
             let mut cfg = vault.config.clone();
             cfg.model.access = choice;
             if let Err(e) = vault.save(cfg, None) {
-                self.sess.notice = format!("保存命令权限失败 · {e}");
+                self.sess.warn(format!("保存命令权限失败 · {e}"));
             }
             self.sess.term.focus = true;
         }
@@ -1096,7 +1083,7 @@ impl App {
                 return;
             }
             self.settings(Page::Security);
-            self.sess.notice = "请先设置主密码".into();
+            self.sess.warn("请先设置主密码");
         }
         if !self.sess.has_tab() {
             self.start_page(ui, tab_action);
@@ -1360,14 +1347,14 @@ impl App {
         let i = match self.persist_host(&mut h, self.auth, None) {
             Ok(i) => i,
             Err(e) => {
-                self.sess.notice = e.to_string();
+                self.sess.warn(e.to_string());
                 return;
             }
         };
         self.draft = Host::default();
         self.draft.port = 22;
         self.filter.clear();
-        self.sess.notice.clear();
+
         if connect {
             self.connect(i);
         }
@@ -1673,5 +1660,5 @@ fn header_tools_work_without_a_session() {
     assert!(matches!(app.sess.dialog.take(), Some(Dialog::Settings(_))));
     click(&mut app, 1261.);
     assert!(matches!(app.sess.dialog.take(), Some(Dialog::Settings(_))));
-    assert_eq!(app.sess.notice, "请先设置主密码");
+    assert_eq!(app.sess.notices.back().unwrap().0, "请先设置主密码");
 }

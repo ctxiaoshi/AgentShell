@@ -33,11 +33,9 @@ pub struct Settings {
     font: u8,
     prompt: prompt::Options,
     mcp: mcp::Config,
-    copied: Option<Instant>,
     current: Zeroizing<String>,
     new_password: Zeroizing<String>,
     confirm: Zeroizing<String>,
-    error: String,
 }
 
 fn pane(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Ui {
@@ -121,11 +119,9 @@ impl Settings {
             font: config.terminal_size(),
             prompt: config.prompt,
             mcp: config.mcp.clone(),
-            copied: None,
             current: Default::default(),
             new_password: Default::default(),
             confirm: Default::default(),
-            error: String::new(),
         }
     }
     fn save(&mut self, vault: &mut Vault, path: &std::path::Path) -> anyhow::Result<()> {
@@ -189,7 +185,6 @@ impl Settings {
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 39.), Sense::click());
             if r.clicked() {
                 self.page = page;
-                self.error.clear();
             }
             let selected = self.page == page;
             if selected || r.hovered() {
@@ -371,7 +366,13 @@ impl Settings {
         }
         caption(ui, "每轮最多执行 5 条命令，执行结果将自动发回模型。");
     }
-    fn mcp(&mut self, ui: &mut Ui, bridge: &mcp::Bridge, saved: &mcp::Config) {
+    fn mcp(
+        &mut self,
+        ui: &mut Ui,
+        bridge: &mcp::Bridge,
+        saved: &mcp::Config,
+        session: &mut Session,
+    ) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("本机 MCP 服务").strong());
             let (label, color) = if &self.mcp != saved {
@@ -395,9 +396,6 @@ impl Settings {
             ui,
             "授权客户端可读取主机、标签、终端文字及截图，并列出远程目录。锁屏时暂停服务。",
         );
-        if !bridge.error.is_empty() && self.mcp.enabled {
-            ui.colored_label(WARN, &bridge.error);
-        }
         ui.add_enabled_ui(self.mcp.enabled,|ui| {
             dialogs::inset().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -410,20 +408,15 @@ impl Settings {
                 ui.horizontal(|ui| {
                     if ui.button("复制客户端配置").clicked(){
                         ui.ctx().copy_text(self.mcp.client_json());
-                        self.copied=Some(Instant::now());
+                        session.success("已复制到剪贴板");
                     }
                     if ui.button("复制令牌").clicked(){
                         ui.ctx().copy_text(self.mcp.token.clone());
-                        self.copied=Some(Instant::now());
-                    }
-                    if self.copied.is_some_and(|t|t.elapsed()<Duration::from_secs(2)){
-                        ui.colored_label(ACCENT,"已复制");
-                        ui.ctx().request_repaint_after(Duration::from_secs(2));
+                        session.success("已复制到剪贴板");
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui|{
                         if ui.button("重置令牌").clicked() {
                             self.mcp.rotate();
-                            self.copied=None;
                         }
                     });
                 });
@@ -530,9 +523,12 @@ impl Settings {
                         Page::Theme => self.themes(ui),
                         Page::Model => self.model(ui),
                         Page::Access => self.access(ui),
-                        Page::Mcp => {
-                            self.mcp(ui, &app.mcp, &app.vault.as_ref().unwrap().config.mcp)
-                        }
+                        Page::Mcp => self.mcp(
+                            ui,
+                            &app.mcp,
+                            &app.vault.as_ref().unwrap().config.mcp,
+                            &mut app.sess,
+                        ),
                         Page::Security => {
                             self.security(ui, app.vault.as_ref().unwrap().protected())
                         }
@@ -559,29 +555,15 @@ impl Settings {
                             ctx.request_repaint();
                             close = true;
                         }
-                        Err(e) => self.error = format!("{e:#}"),
+                        Err(e) => app.sess.warn(format!("{e:#}")),
                     }
                 }
                 if ui.add_sized([74., 34.], Button::new("取消")).clicked() {
                     close = true;
                 }
-                let msg = if self.error.is_empty() {
-                    &app.sess.notice
-                } else {
-                    &self.error
-                };
-                if !msg.is_empty() {
-                    ui.add(Label::new(RichText::new(msg).size(13.).color(WARN)).truncate())
-                        .on_hover_text(msg);
-                }
             });
         });
-        if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
-            app.sess.notice.clear();
-            true
-        } else {
-            false
-        }
+        close || ctx.input(|i| i.key_pressed(Key::Escape))
     }
 }
 

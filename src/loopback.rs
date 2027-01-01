@@ -624,6 +624,50 @@ impl russh_sftp::server::Handler for Uploads {
     }
 }
 #[tokio::test]
+async fn sftp_transfer_reports_bytes_and_persists_complete_download() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("payload.bin");
+    let dest = dir.path().join("result.bin");
+    let payload = vec![0x4b; 170_301];
+    std::fs::write(&src, &payload)?;
+    let (a, b) = tokio::io::duplex(65536);
+    tokio::spawn(async move {
+        russh_sftp::server::run(b, Files::default()).await;
+    });
+    let session = russh_sftp::client::SftpSession::new(a).await?;
+    let (events, mut rx) = tokio::sync::mpsc::channel(1);
+    for (upload, job) in [
+        (true, Job::Upload("/demo/target".into(), vec![src])),
+        (
+            false,
+            Job::Download("/demo/target/payload.bin".into(), dest.clone()),
+        ),
+    ] {
+        let observe = async {
+            let Some(Message::Transfer(mut progress)) = rx.recv().await else {
+                panic!("missing transfer")
+            };
+            let mut previous = 0;
+            let mut intermediate = false;
+            while progress.changed().await.is_ok() {
+                let p = progress.borrow_and_update();
+                assert_eq!(p.upload, upload);
+                assert!(p.bytes >= previous && p.bytes <= payload.len() as u64);
+                intermediate |= p.bytes > 0 && p.bytes < payload.len() as u64;
+                previous = p.bytes;
+            }
+            assert!(intermediate);
+            assert_eq!(progress.borrow().total, Some(payload.len() as u64));
+            assert_eq!(progress.borrow().bytes, payload.len() as u64);
+        };
+        let (result, ()) = tokio::join!(files::run(Some(&session), job, &events), observe);
+        assert!(matches!(result?, Change::Done(_)));
+    }
+    assert_eq!(std::fs::read(dest)?, payload);
+    Ok(())
+}
+
+#[tokio::test]
 async fn mixed_folder_upload() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("project");
@@ -640,12 +684,20 @@ async fn mixed_folder_upload() -> Result<()> {
         russh_sftp::server::run(b, server).await;
     });
     let session = russh_sftp::client::SftpSession::new(a).await?;
+    let (events, mut rx) = tokio::sync::mpsc::channel(1);
     let result = files::run(
         Some(&session),
         Job::Upload("/remote".into(), vec![conflict, root, single]),
+        &events,
     )
     .await?;
-    assert!(matches!(result,Change::Done(s) if s.contains("2 项") && s.contains("1 项未完成")));
+    assert!(matches!(result,Change::Partial(s) if s.contains("2 项") && s.contains("1 项未完成")));
+    let Some(Message::Transfer(progress)) = rx.recv().await else {
+        panic!("missing upload progress")
+    };
+    assert_eq!(progress.borrow().bytes, 5);
+    assert_eq!(progress.borrow().total, Some(8));
+    assert!(progress.has_changed().is_err());
     let mut received = records.lock().unwrap().clone();
     received.sort();
     assert_eq!(
@@ -790,7 +842,7 @@ fn editor_protects_unsaved_changes_at_minimum_size() -> Result<()> {
     draw_modal(&ctx, &mut app, vec![key]);
     assert!(app.sess.working && app.sess.dialog.is_some());
     app.sess.working = false;
-    app.sess.notice = "远端文件已变化".into();
+    app.sess.warn("远端文件已变化");
     click_modal(&ctx, &mut app, "取消");
     click_modal(&ctx, &mut app, "放弃修改");
     assert!(app.sess.dialog.is_none());

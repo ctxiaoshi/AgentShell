@@ -11,6 +11,7 @@ mod local;
 mod local_stats;
 mod markdown;
 mod mcp;
+mod notifications;
 mod panels;
 mod prompt;
 mod remote;
@@ -133,7 +134,8 @@ struct Session {
     files_open: bool,
     open_requested: Option<Instant>,
     dialog: Option<Dialog>,
-    notice: String,
+    notices: std::collections::VecDeque<(String, bool)>,
+    transfer: Option<tokio::sync::watch::Receiver<files::Progress>>,
     conn: Option<Connection>,
     host: Option<usize>,
     local: Option<String>,
@@ -172,7 +174,6 @@ impl Session {
             self.local = Some("本地终端".into());
             Connection::local()
         });
-        self.notice.clear();
         self.term.focus = true;
     }
     fn disconnected(&mut self) {
@@ -188,7 +189,7 @@ impl Session {
             local: self.local.take(),
             term: std::mem::take(&mut self.term),
             files_open: self.files_open,
-            notice: std::mem::take(&mut self.notice),
+            notices: std::mem::take(&mut self.notices),
             dialog,
             ..Default::default()
         };
@@ -200,7 +201,7 @@ impl Session {
     }
     fn job(&mut self, job: Job) {
         if self.working {
-            self.notice = "请等待当前文件操作完成".into();
+            self.warn("请等待当前文件操作完成");
             return;
         }
         if !self.ready {
@@ -241,7 +242,7 @@ impl Session {
             self.refresh();
         }
     }
-    fn pump(&mut self) {
+    fn pump(&mut self) -> bool {
         for _ in 0..64 {
             let Some(c) = &mut self.conn else { break };
             let Ok(msg) = c.events.try_recv() else { break };
@@ -281,8 +282,16 @@ impl Session {
                         self.measuring = false;
                     }
                 }
+                Message::McpTransfer(Ok(text)) => self.success(text),
+                Message::McpTransfer(Err(text)) => self.warn(text),
+                Message::Transfer(progress) => self.transfer = Some(progress),
+                Message::Closed if self.term.user_exit => return true,
+                Message::Closed => {
+                    self.warn("连接已关闭");
+                    self.disconnected();
+                }
                 Message::End(msg) => {
-                    self.notice = msg;
+                    self.warn(msg);
                     self.disconnected();
                 }
                 Message::Error(msg) => {
@@ -290,11 +299,18 @@ impl Session {
                     if self.picker.is_none() {
                         self.term.picking = false;
                     }
-                    self.notice = msg;
+                    self.warn(msg);
                 }
                 Message::Delta(chunk) => {
                     if self.term.busy {
                         self.term.append_answer(&chunk);
+                    }
+                }
+                Message::AgentError(reason) => {
+                    if self.term.busy {
+                        self.term.stop();
+                        self.term.focus = true;
+                        self.warn(format!("AI · {reason}"));
                     }
                 }
                 Message::Answer(a) => {
@@ -322,7 +338,6 @@ impl Session {
                             self.files = Some(l)
                         }
                         Change::Opened(doc) => {
-                            self.notice.clear();
                             self.waiting.push_back(Dialog::Document(doc));
                         }
                         Change::Saved => {
@@ -330,22 +345,35 @@ impl Session {
                                 self.dialog = None;
                             }
                             self.term.focus = true;
-                            self.notice = "已保存".into();
+                            self.success("已保存");
+                            self.refresh();
+                        }
+                        Change::Partial(s) => {
+                            self.warn(s);
                             self.refresh();
                         }
                         Change::Done(s) => {
-                            self.notice = s;
+                            self.success(s);
                             self.refresh();
                         }
                     }
                 }
             }
         }
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|rx| rx.has_changed().is_err())
+        {
+            self.transfer = None;
+        }
         self.term.tick();
         self.try_open_directory();
+        false
     }
 }
 struct App {
+    toasts: notifications::Center,
     mcp: mcp::Bridge,
     store: PathBuf,
     vault: Option<Vault>,
@@ -375,10 +403,8 @@ impl App {
             vault,
             password: String::new(),
             unlock_failed: !notice.is_empty(),
-            sess: Session {
-                notice,
-                ..Default::default()
-            },
+            toasts: notifications::Center::new(&notice),
+            sess: Session::default(),
             background: vec![],
             next_tab: 0,
             started: false,
@@ -403,7 +429,7 @@ impl App {
         self.mcp = Default::default();
         self.password.zeroize();
         self.unlock_failed = false;
-        self.sess.notice.clear();
+        self.toasts = Default::default();
         ctx.memory_mut(|m| m.data.clear());
         ctx.request_repaint();
     }
@@ -513,11 +539,17 @@ impl App {
     }
     fn pump(&mut self) {
         let access = self.vault.as_ref().map(|v| v.config.model.access);
+        let mut exited = Vec::new();
         for s in std::iter::once(&mut self.sess).chain(&mut self.background) {
-            s.pump();
+            if s.pump() {
+                exited.push(s.tab);
+            }
             if let Some(access) = access {
                 s.term.limit_permissions(access);
             }
+        }
+        for tab in exited {
+            self.close_tab(tab);
         }
         for s in &mut self.background {
             if access.is_some()
@@ -544,7 +576,7 @@ impl App {
                     );
                 } else if self.sess.working {
                     self.sess.term.picking = false;
-                    self.sess.notice = "请等待当前文件操作完成".into();
+                    self.sess.warn("请等待当前文件操作完成");
                 } else {
                     self.sess.picker = None;
                     self.sess.job(Job::List(".".into(), true));
@@ -559,7 +591,7 @@ impl App {
                 let m = &self.vault.as_ref().unwrap().config.model;
                 if ai::endpoint(m).is_err() {
                     self.settings(Page::Model);
-                    self.sess.notice = "请先设置模型地址和名称".into();
+                    self.sess.warn("请先设置模型地址和名称");
                     return;
                 }
                 let Some(conn) = self.sess.conn.as_ref() else {
@@ -576,7 +608,7 @@ impl App {
                     paths: t.refs.clone(),
                 };
                 if conn.send.send(request).is_err() {
-                    self.sess.notice = "连接已关闭，提问未发送".into();
+                    self.sess.warn("连接已关闭，提问未发送");
                     return;
                 }
                 let question = std::mem::take(&mut t.line);
@@ -587,7 +619,6 @@ impl App {
     }
     fn settings(&mut self, page: Page) {
         let cfg = &self.vault.as_ref().unwrap().config;
-        self.sess.notice.clear();
         self.sess.dialog = Some(Dialog::Settings(Box::new(Settings::new(page, cfg))));
     }
 }
@@ -635,6 +666,7 @@ impl eframe::App for App {
                 ui.ctx().request_repaint_after(Duration::from_millis(150))
             }
             self.unlock_ui(ui);
+            self.toasts.show(ui.ctx(), &[]);
             return;
         }
         if self.sess.local.is_some() && self.sess.conn.is_none() {
@@ -649,6 +681,7 @@ impl eframe::App for App {
         self.panels(ui);
         if self.vault.is_some() {
             self.modal(ui.ctx());
+            self.notifications(ui.ctx());
         }
     }
 }

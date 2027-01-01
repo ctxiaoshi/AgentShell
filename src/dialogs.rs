@@ -145,13 +145,7 @@ impl App {
                             self.unlock_failed = false;
                         }
                         input.request_focus();
-                        if self.unlock_failed {
-                            ui.label(
-                                RichText::new("解锁失败，请检查主密码和配置文件。")
-                                    .size(13.)
-                                    .color(WARN),
-                            );
-                        } else {
+                        {
                             let msg = if self.sessions().any(|s| s.ready) {
                                 "终端仍在运行，解锁后可继续当前会话。"
                             } else if self.sess.has_tab() {
@@ -175,12 +169,17 @@ impl App {
                                 Ok(Some(v)) => {
                                     self.vault = Some(v);
                                     self.last = Instant::now();
-                                    self.sess.notice.clear();
+                                    self.toasts = Default::default();
                                     self.unlock_failed = false;
                                     self.sess.term.focus = true;
                                     input.surrender_focus();
                                 }
-                                _ => self.unlock_failed = true,
+                                _ => {
+                                    self.unlock_failed = true;
+                                    self.toasts = notifications::Center::new(
+                                        "解锁失败，请检查主密码和配置文件。",
+                                    );
+                                }
                             }
                             self.password.zeroize();
                             ui.ctx().request_repaint();
@@ -294,16 +293,12 @@ impl App {
                         if ui.memory(|m| m.focused().is_none()) {
                             r.request_focus();
                         }
-                        if r.changed() {
-                            self.sess.notice.clear();
-                        }
+
                         ("创建文件夹", false)
                     }
                     _ => unreachable!(),
                 };
-                if !self.sess.notice.is_empty() {
-                    note(ui, &self.sess.notice, WARN);
-                }
+
                 ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     confirm |= if destructive {
@@ -326,7 +321,7 @@ impl App {
                             self.host_removed(*i);
                             close = true;
                         }
-                        Err(e) => self.sess.notice = e.to_string(),
+                        Err(e) => self.sess.warn(e.to_string()),
                     }
                 }
                 Dialog::CloseTab(i) => {
@@ -339,13 +334,14 @@ impl App {
                         || name.contains('/')
                         || name.contains(char::is_control)
                     {
-                        self.sess.notice = "请填写有效的文件夹名称，不能包含路径分隔符。".into();
+                        self.sess
+                            .warn("请填写有效的文件夹名称，不能包含路径分隔符。");
                     } else if self.sess.ready && !self.sess.working {
                         let cwd = self.sess.files.as_ref().map_or(".", |l| l.path.as_str());
                         self.sess.job(Job::Mkdir(files::join(cwd, name)));
                         close = true;
                     } else {
-                        self.sess.notice = "请等待主机连接及当前文件操作完成".into();
+                        self.sess.warn("请等待主机连接及当前文件操作完成");
                     }
                 }
                 _ => unreachable!(),
@@ -353,7 +349,6 @@ impl App {
         }
         if close {
             self.sess.term.focus = true;
-            self.sess.notice.clear();
         } else {
             self.sess.dialog = Some(d);
         }
@@ -373,13 +368,13 @@ impl App {
         if !host.pin.is_empty() {
             let matches = host.pin == fingerprint;
             if !matches {
-                self.sess.notice = "主机指纹与已保存的指纹不一致，已拒绝连接。".into();
+                self.sess.warn("主机指纹与已保存的指纹不一致，已拒绝连接。");
             }
             let _ = reply.send(matches);
             return;
         }
         let id = Id::unique("confirm-ssh-fingerprint");
-        let copy_id = id.with(("copy", &fingerprint));
+        let mut copied = false;
         let mut cancel = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let mut trust = false;
         window(ctx, id, 22).show(ctx, |ui| {
@@ -403,18 +398,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("主机密钥指纹").color(MUTED).size(13.));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let copied = ctx
-                            .data(|d| d.get_temp::<Instant>(copy_id))
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
-                        let (icon, label) = if copied {
-                            ("check", "已复制")
-                        } else {
-                            ("copy", "复制指纹")
-                        };
-                        if icons::button(ui, icon, label, Color32::TRANSPARENT, ACCENT) {
+                        if icons::button(ui, "copy", "复制指纹", Color32::TRANSPARENT, ACCENT) {
                             ctx.copy_text(fingerprint.clone());
-                            ctx.data_mut(|d| d.insert_temp(copy_id, Instant::now()));
-                            ctx.request_repaint_after(Duration::from_millis(1500));
+                            copied = true;
                         }
                     });
                 });
@@ -431,34 +417,33 @@ impl App {
                     .color(MUTED)
                     .size(13.),
             );
-            if !self.sess.notice.is_empty() {
-                ui.colored_label(WARN, &self.sess.notice);
-            }
+
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 trust = primary(ui, "信任并连接");
                 cancel |= ui.add_sized([92., 36.], Button::new("取消连接")).clicked();
             });
         });
+        if copied {
+            self.sess.success("已复制主机指纹");
+        }
         if cancel {
             let _ = reply.send(false);
-            self.sess.notice.clear();
         } else if trust {
             let vault = self.vault.as_mut().unwrap();
             let mut cfg = vault.config.clone();
             cfg.hosts[i].pin = fingerprint.clone();
             if let Err(e) = vault.save(cfg, None) {
-                self.sess.notice = format!("指纹保存失败 · {e}");
+                self.sess.warn(format!("指纹保存失败 · {e}"));
                 self.sess.dialog = Some(Dialog::Trust(fingerprint, reply));
                 return;
             }
-            self.sess.notice.clear();
+
             let _ = reply.send(true);
         } else {
             self.sess.dialog = Some(Dialog::Trust(fingerprint, reply));
             return;
         }
-        ctx.data_mut(|d| d.remove::<Instant>(copy_id));
         self.sess.term.focus = true;
     }
 }
@@ -709,9 +694,7 @@ impl App {
                     if !dirty {
                         *discard = false;
                     }
-                    if !self.sess.notice.is_empty() {
-                        note(ui, &self.sess.notice, WARN);
-                    }
+
                     ui.separator();
                     let can_save = dirty && self.sess.ready && !busy;
                     let mut save = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
@@ -755,7 +738,7 @@ impl App {
                     close = !busy && (close || abandon);
                     if save && can_save && !close {
                         *discard = false;
-                        self.sess.notice.clear();
+
                         self.sess.job(Job::Save(
                             path.clone(),
                             editor.original.clone(),

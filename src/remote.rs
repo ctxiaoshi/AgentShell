@@ -49,8 +49,20 @@ pub enum Event {
     Error(String),
     Delta(String),
     Answer(String),
+    AgentError(String),
     Proposal(ai::Command, bool, oneshot::Sender<Option<String>>),
+    Transfer(tokio::sync::watch::Receiver<files::Progress>),
+    McpTransfer(Result<String, String>),
+    Closed,
     End(String),
+}
+impl Event {
+    pub fn answer(result: Result<String>) -> Self {
+        match result {
+            Ok(text) => Self::Answer(text),
+            Err(e) => Self::AgentError(format!("{e:#}")),
+        }
+    }
 }
 pub struct Connection {
     pub send: mpsc::UnboundedSender<Request>,
@@ -79,10 +91,10 @@ impl Connection {
         let (tx, events) = mpsc::channel(128);
         let task = tokio::spawn(async move {
             let msg = match run(rx, tx.clone()).await {
-                Ok(()) => "连接已关闭".into(),
-                Err(e) => format!("{e:#}"),
+                Ok(()) => Event::Closed,
+                Err(e) => Event::End(format!("{e:#}")),
             };
-            let _ = tx.send(Event::End(msg)).await;
+            let _ = tx.send(msg).await;
         });
         Self { send, events, task }
     }
@@ -176,7 +188,7 @@ async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Resul
         while let Some(work) = file_rx.recv().await {
             let job = match work {
                 Work::Mcp(call) => {
-                    call.files(sftp.as_ref()).await;
+                    call.files(sftp.as_ref(), &events).await;
                     continue;
                 }
                 Work::File(j) => j,
@@ -206,7 +218,7 @@ async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Resul
                     continue;
                 }
             };
-            let evt = match files::run(sftp.as_ref(), job).await {
+            let evt = match files::run(sftp.as_ref(), job, &events).await {
                 Ok(change) => Event::Files(change),
                 Err(e) => Event::Error(format!("{e:#}")),
             };
@@ -288,8 +300,8 @@ async fn run(h: Host, mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Resul
                     let events=tx.clone();
 
                     agent=Some(tasks.spawn(async move{
-                        let msg=run_agent(&events,model,question,history,paths,files).await.unwrap_or_else(|e|format!("AI · {e:#}"));
-                        let _=events.send(Event::Answer(msg)).await;
+                        let msg=run_agent(&events,model,question,history,paths,files).await;
+                        let _=events.send(Event::answer(msg)).await;
                     }));
                 }
                 Some(Request::Stop)=>{if let Some(a)=agent.take(){a.abort();}},
@@ -740,6 +752,61 @@ fn project_details_are_read_only_and_scoped() {
 }
 
 #[tokio::test]
+async fn exit_only_closes_its_own_terminated_shell() -> Result<()> {
+    use crate::{Action, App, Route, Session};
+    let temp = tempfile::tempdir()?;
+    let mut app = App::new(temp.path().join("config.json"));
+    for (line, extra, end, close) in [
+        ("exit", "", Event::Closed, true),
+        ("exit 1", "", Event::Closed, true),
+        ("logout", "", Event::Closed, true),
+        ("exit", "outer@host:~$ ", Event::Closed, false),
+        ("exit", "", Event::End("network error".into()), false),
+        ("echo exit", "", Event::Closed, false),
+        ("exit && pwd", "", Event::Closed, false),
+    ] {
+        let (send, mut rx) = mpsc::unbounded_channel();
+        let (tx, events) = mpsc::channel(8);
+        app.sess = Session {
+            host: Some(0),
+            tab: 1,
+            ready: true,
+            conn: Some(Connection {
+                send,
+                events,
+                task: tokio::spawn(async {}),
+            }),
+            ..Default::default()
+        };
+        app.background = vec![Session {
+            tab: 2,
+            local: Some("test".into()),
+            ..Default::default()
+        }];
+        app.sess.term.output(b"dev@box:~$ ");
+        app.sess.term.line = line.into();
+        app.action(Action::Submit(Route::Shell));
+        assert!(matches!(rx.try_recv(), Ok(Request::Data(_))));
+        app.pump();
+        assert!(app.sess.ready);
+        app.select(2);
+        tx.send(Event::Output(format!("{line}\r\n{extra}").into_bytes()))
+            .await
+            .unwrap();
+        tx.send(end).await.unwrap();
+        app.pump();
+        assert_eq!(app.sess.tab, 2);
+        assert_eq!(app.session(1).is_none(), close, "{line} {extra}");
+        if !close {
+            let session = app.session_mut(1).unwrap();
+            assert!(!session.ready && !session.notices.is_empty());
+            assert!(session.term.context(4096).contains(line));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn ai_messages_and_commands_return_to_their_own_tab() -> Result<()> {
     use crate::{Action, App, Route, Session};
     let temp = tempfile::tempdir()?;
@@ -846,7 +913,7 @@ async fn ai_messages_and_commands_return_to_their_own_tab() -> Result<()> {
     app.sess.term.stop();
     ta.send(Event::End("lost alpha".into())).await.unwrap();
     app.pump();
-    assert!(app.sess.ready && app.sess.notice.is_empty() && !app.background[0].ready);
+    assert!(app.sess.ready && app.sess.notices.is_empty() && !app.background[0].ready);
     app.sess.term.clear();
     assert!(!app.sess.term.context(4096).contains("reply-beta"));
     assert!(app.background[0].term.context(4096).contains("reply-alpha"));

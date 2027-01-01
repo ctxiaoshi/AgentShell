@@ -215,6 +215,7 @@ pub struct Terminal {
     index: usize,
     pending: bool,
     executing: Option<Instant>,
+    pub(super) user_exit: bool,
     pub focus: bool,
     pub picking: bool,
     composing: bool,
@@ -441,6 +442,7 @@ impl Default for Terminal {
             index: 0,
             pending: true,
             executing: None,
+            user_exit: false,
             focus: true,
             picking: false,
             composing: false,
@@ -474,6 +476,7 @@ impl Terminal {
                 || self.vt.callbacks().exit.is_some())
         {
             self.executing = None;
+            self.user_exit = false;
         }
         if let Some(clear) = &mut self.clear_echo {
             clear.saw_newline |= data.contains(&b'\n');
@@ -624,6 +627,7 @@ impl Terminal {
     }
     pub fn disconnected(&mut self) {
         self.executing = None;
+        self.user_exit = false;
         self.clear_echo = None;
         self.vt.callbacks_mut().directory = None;
         self.cwd = None;
@@ -635,7 +639,7 @@ impl Terminal {
             self.vt.process(b"\x1b[?1049l");
         }
         self.vt.process(b"\x1b[0m\x1b[?25h\r\n");
-        self.output("\x1b[33m--- 已断开 · 可以重新连接 ---\x1b[0m\r\n".as_bytes());
+        self.dirty = true;
         self.pending = true;
         self.picking = false;
         self.focus = true;
@@ -923,11 +927,7 @@ impl Terminal {
         if self.streaming
             && let Some(Part::Reply(partial)) = self.parts.back_mut()
         {
-            if text.starts_with("AI · ") {
-                partial.push_str("\n\n");
-            } else {
-                partial.clear();
-            }
+            partial.clear();
         }
         self.append_answer(text);
         self.streaming = false;
@@ -1061,12 +1061,27 @@ impl Terminal {
             }
             self.history.push(command.clone());
         }
-        let _ = tx.send(Request::Data(format!("{command}\r").into_bytes()));
+        // Only a submitted user command can close a tab. A nested shell
+        // returning to its parent prompt clears this intent in output().
+        let mut words = command.split_whitespace();
+        let exit = match words.next() {
+            Some(word) if word.eq_ignore_ascii_case("exit") => {
+                words.next().is_none_or(|code| code.parse::<i32>().is_ok())
+                    && words.next().is_none()
+            }
+            Some("logout") => words.next().is_none(),
+            _ => false,
+        };
+        self.user_exit = tx
+            .send(Request::Data(format!("{command}\r").into_bytes()))
+            .is_ok()
+            && exit;
         self.reset_line();
     }
     fn submitted(&mut self, prompt: &str, command: &str) {
         self.vt.callbacks_mut().directory = None;
         self.cd_target = cd_target(command, self.directory());
+        self.user_exit = false;
         self.executing = (!command.trim().is_empty()).then(Instant::now);
         // Some terminfo entries only send ED 2, which leaves scrollback intact.
         self.clear_echo = None;

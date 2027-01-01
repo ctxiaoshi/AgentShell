@@ -46,6 +46,7 @@ pub enum Change {
     Listed(Listing, bool),
     Opened(Document),
     Done(String),
+    Partial(String),
     Saved,
 }
 pub fn join(dir: &str, name: &str) -> String {
@@ -293,7 +294,77 @@ fn preview(path: &str, data: Vec<u8>) -> Result<(Vec<Entry>, bool)> {
     }
     Ok((entries, false))
 }
-pub(super) async fn upload(s: &Sftp, dir: &str, root: PathBuf) -> Result<()> {
+#[derive(Clone)]
+pub struct Progress {
+    pub upload: bool,
+    pub name: String,
+    pub bytes: u64,
+    pub total: Option<u64>,
+}
+type Reporter = tokio::sync::watch::Sender<Progress>;
+
+// The session's serial SFTP worker owns the sender until the entire operation
+// (including flush/rename) finishes. A slow UI never queues per-chunk events.
+impl Progress {
+    async fn start(events: &crate::remote::Tx, upload: bool, name: String) -> Reporter {
+        let (tx, rx) = tokio::sync::watch::channel(Self {
+            upload,
+            name,
+            bytes: 0,
+            total: None,
+        });
+        let _ = events.send(crate::remote::Event::Transfer(rx)).await;
+        tx
+    }
+    pub(super) async fn uploading(events: &crate::remote::Tx, paths: &[PathBuf]) -> Reporter {
+        let name = match paths {
+            [path] => path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            _ => format!("{} 项", paths.len()),
+        };
+        let tx = Self::start(events, true, name).await;
+        let roots = paths.to_vec();
+        // Measuring is best-effort. Only the transfer itself decides which
+        // entries can be copied, and still reports partial failures.
+        let total = tokio::task::spawn_blocking(move || {
+            let mut total = 0u64;
+            for root in roots {
+                for entry in WalkDir::new(root).follow_root_links(false) {
+                    let entry = entry.ok()?;
+                    if entry.file_type().is_file() {
+                        total = total.checked_add(entry.metadata().ok()?.len())?;
+                    }
+                }
+            }
+            Some(total)
+        })
+        .await
+        .unwrap_or_default();
+        tx.send_modify(|p| p.total = total);
+        tx
+    }
+}
+
+async fn copy_tracked(
+    src: &mut (impl tokio::io::AsyncRead + Unpin),
+    dst: &mut (impl tokio::io::AsyncWrite + Unpin),
+    progress: &Reporter,
+) -> Result<()> {
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let n = src.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        dst.write_all(&buffer[..n]).await?;
+        progress.send_modify(|p| p.bytes += n as u64);
+    }
+}
+
+pub(super) async fn upload(s: &Sftp, dir: &str, root: PathBuf, progress: &Reporter) -> Result<()> {
     ensure!(!root.is_symlink(), "不上传软链接");
     let base = root.parent().context("请选择具体的文件或文件夹")?;
     for item in WalkDir::new(&root).follow_links(false) {
@@ -318,7 +389,7 @@ pub(super) async fn upload(s: &Sftp, dir: &str, root: PathBuf) -> Result<()> {
                 .open_with_flags(path.as_str(), Flags::CREATE | Flags::EXCLUDE | Flags::WRITE)
                 .await
                 .with_context(|| format!("无法创建 {path}，不覆盖同名文件"))?;
-            tokio::io::copy(&mut local, &mut out).await?;
+            copy_tracked(&mut local, &mut out, progress).await?;
             out.shutdown().await?;
         }
     }
@@ -361,15 +432,26 @@ pub async fn attachments(s: Option<&Sftp>, paths: Vec<String>) -> Result<String>
     Ok(prompt)
 }
 
-pub(super) async fn download(s: &Sftp, path: &str, local: PathBuf, overwrite: bool) -> Result<()> {
-    ensure!(
-        s.symlink_metadata(path).await?.file_type().is_file(),
-        "只能下载普通文件"
-    );
+pub(super) async fn download(
+    s: &Sftp,
+    path: &str,
+    local: PathBuf,
+    overwrite: bool,
+    events: &crate::remote::Tx,
+) -> Result<()> {
+    let progress = Progress::start(
+        events,
+        false,
+        path.rsplit('/').next().unwrap_or(path).into(),
+    )
+    .await;
+    let meta = s.symlink_metadata(path).await?;
+    ensure!(meta.file_type().is_file(), "只能下载普通文件");
+    progress.send_modify(|p| p.total = meta.size);
     let mut f = s.open(path).await?;
     let tmp = tempfile::NamedTempFile::new_in(local.parent().context("路径错误")?)?;
     let mut dest = tokio::fs::File::from_std(tmp.reopen()?);
-    tokio::io::copy(&mut f, &mut dest).await?;
+    copy_tracked(&mut f, &mut dest, &progress).await?;
     dest.flush().await?;
     drop(dest);
     if overwrite {
@@ -380,7 +462,7 @@ pub(super) async fn download(s: &Sftp, path: &str, local: PathBuf, overwrite: bo
     Ok(())
 }
 
-pub async fn run(s: Option<&Sftp>, job: Job) -> Result<Change> {
+pub async fn run(s: Option<&Sftp>, job: Job, events: &crate::remote::Tx) -> Result<Change> {
     let s = s.context("此主机没有可用的 SFTP 服务")?;
     match job {
         Job::List(p, pick) => Ok(Change::Listed(list(s, &p).await?, pick)),
@@ -466,6 +548,7 @@ pub async fn run(s: Option<&Sftp>, job: Job) -> Result<Change> {
             Ok(Change::Saved)
         }
         Job::Upload(dir, paths) => {
+            let progress = Progress::uploading(events, &paths).await;
             let total = paths.len();
             let mut failed = 0;
             let mut first = None;
@@ -475,19 +558,22 @@ pub async fn run(s: Option<&Sftp>, job: Job) -> Result<Change> {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
-                if let Err(e) = upload(s, &dir, path).await {
+                if let Err(e) = upload(s, &dir, path, &progress).await {
                     failed += 1;
                     first.get_or_insert_with(|| format!("{name} · {e:#}"));
                 }
             }
-            Ok(Change::Done(if let Some(reason) = first {
-                format!("已上传 {} 项，{failed} 项未完成。{reason}", total - failed)
+            Ok(if let Some(reason) = first {
+                Change::Partial(format!(
+                    "已上传 {} 项，{failed} 项未完成。{reason}",
+                    total - failed
+                ))
             } else {
-                format!("已上传 {total} 项至 {dir}")
-            }))
+                Change::Done(format!("已上传 {total} 项至 {dir}"))
+            })
         }
         Job::Download(p, local) => {
-            download(s, &p, local, true).await?;
+            download(s, &p, local, true, events).await?;
             Ok(Change::Done("下载完成".into()))
         }
         Job::Mkdir(p) => {

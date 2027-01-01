@@ -282,8 +282,8 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Request>, tx: Tx) -> Result<()>
                         let result=async{
                             let text=tokio::task::spawn_blocking(move||crate::files::local_attachments(paths)).await??;
                             remote::chat(&events,model,question,history,text).await
-                        }.await.unwrap_or_else(|e|format!("AI · {e:#}"));
-                        let _=events.send(Event::Answer(result)).await;
+                        }.await;
+                        let _=events.send(Event::answer(result)).await;
                     }));
                 }
                 Some(req)=>{

@@ -114,7 +114,11 @@ impl App {
     pub(super) fn mcp_tick(&mut self, ctx: &egui::Context) {
         let Some(vault) = &self.vault else { return };
         let cfg = &vault.config;
+        let failed = !self.mcp.error.is_empty();
         self.mcp.sync(&cfg.mcp, ctx);
+        if !failed && !self.mcp.error.is_empty() {
+            self.sess.warn(self.mcp.error.clone());
+        }
         let Some(rx) = &mut self.mcp.rx else { return };
         // Limit work per frame even if a client floods the bounded queue.
         for _ in 0..4 {
@@ -194,11 +198,19 @@ impl App {
 }
 
 impl Call {
-    pub async fn files(mut self, sftp: Option<&SftpSession>) {
+    pub async fn files(mut self, sftp: Option<&SftpSession>, events: &crate::remote::Tx) {
         tokio::select! {
             biased;
             _=self.reply.closed()=>{},
-            result=file_call(&self.name,&self.args,sftp)=>{
+            result=file_call(&self.name,&self.args,sftp,events)=>{
+                if matches!(self.name.as_str(), "upload_file" | "download_file") {
+                    let action = if self.name == "upload_file" {"上传"} else {"下载"};
+                    let status = match &result {
+                        Ok(_) => Ok(format!("MCP · {action}完成")),
+                        Err(e) => Err(format!("MCP · {action}失败 · {e:#}")),
+                    };
+                    let _ = events.send(crate::remote::Event::McpTransfer(status)).await;
+                }
                 let _=self.reply.send(result);
             }
         }
@@ -219,7 +231,12 @@ fn local_path(path: &str) -> Result<PathBuf> {
     );
     Ok(p.to_owned())
 }
-async fn file_call(name: &str, args: &Value, sftp: Option<&SftpSession>) -> Reply {
+async fn file_call(
+    name: &str,
+    args: &Value,
+    sftp: Option<&SftpSession>,
+    events: &crate::remote::Tx,
+) -> Reply {
     let s = sftp.context("此主机没有可用的 SFTP 服务")?;
     let arg = |key: &str| args[key].as_str().context("缺少路径参数");
     let remote = |key: &str| -> Result<&str> {
@@ -259,14 +276,15 @@ async fn file_call(name: &str, args: &Value, sftp: Option<&SftpSession>) -> Repl
                     .to_str()
                     .context("路径不是 UTF-8")?,
             );
-            files::upload(s, dir, local).await?;
+            let progress = files::Progress::uploading(events, std::slice::from_ref(&local)).await;
+            files::upload(s, dir, local, &progress).await?;
             Ok(json!({"uploaded":dest}))
         }
         "download_file" => {
             let remote = remote("remote_path")?;
             let local = local_path(arg("local_path")?)?;
             ensure!(!tokio::fs::try_exists(&local).await?, "本地文件已存在");
-            files::download(s, remote, local, false).await?;
+            files::download(s, remote, local, false, events).await?;
             Ok(json!({"downloaded":arg("local_path")?}))
         }
         _ => bail!("未知文件操作"),
