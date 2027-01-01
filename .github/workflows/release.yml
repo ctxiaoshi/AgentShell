@@ -2,7 +2,16 @@ name: Release AgentShell
 
 on:
   push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v0.1.0)
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: read
@@ -25,10 +34,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - name: Check version and select Rust
         shell: bash
         run: |
-          test "$GITHUB_REF_NAME" = "v$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$RELEASE_TAG" = "v$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
           rustup toolchain install 1.96.0 --profile minimal --no-self-update
           rustc +1.96.0 -vV
       - name: Install Linux desktop development libraries
@@ -42,6 +53,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
+          export GITHUB_REF_NAME="$RELEASE_TAG"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             python .github/package.py
           else
@@ -75,7 +87,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          test -s "AgentShell-$GITHUB_REF_NAME-windows-x64.exe"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test -s "AgentShell-$RELEASE_TAG-windows-x64.exe"
           sha256sum AgentShell-* > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           {
@@ -92,7 +105,7 @@ jobs:
                 *macos-x64.zip) label="macOS Intel" ;;
                 *) exit 1 ;;
               esac
-              echo "- [$label]($GITHUB_SERVER_URL/$GH_REPO/releases/download/$GITHUB_REF_NAME/$asset)"
+              echo "- [$label]($GITHUB_SERVER_URL/$GH_REPO/releases/download/$RELEASE_TAG/$asset)"
             done
             echo
             echo 'Windows 下载 EXE 后直接运行，程序未做代码签名。'
@@ -105,6 +118,6 @@ jobs:
               echo 'macOS 解压后获得 AgentShell.app。仅使用本地临时签名，未经 Apple 开发者签名和公证。'
             fi
             echo
-            echo "校验文件见 [SHA256SUMS.txt]($GITHUB_SERVER_URL/$GH_REPO/releases/download/$GITHUB_REF_NAME/SHA256SUMS.txt)。[使用说明]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_REF_NAME/README.md)"
+            echo "校验文件见 [SHA256SUMS.txt]($GITHUB_SERVER_URL/$GH_REPO/releases/download/$RELEASE_TAG/SHA256SUMS.txt)。[使用说明]($GITHUB_SERVER_URL/$GH_REPO/blob/$RELEASE_TAG/README.md)"
           } > ../notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "AgentShell $GITHUB_REF_NAME" --notes-file ../notes.md AgentShell-* SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" --verify-tag --title "AgentShell $RELEASE_TAG" --notes-file ../notes.md AgentShell-* SHA256SUMS.txt
