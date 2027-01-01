@@ -444,7 +444,7 @@ pub(super) async fn chat(
     .await??;
     for turn in 0..=5 {
         let answer = ai::ask(&m, &mut budget, &prompt, tx).await?;
-        let Some(proposal) = ai::instruction(&answer) else {
+        let Some((proposal, auto)) = ai::instruction(&answer, m.access) else {
             return Ok(answer);
         };
         if turn == 5 {
@@ -452,7 +452,6 @@ pub(super) async fn chat(
         }
         let cmd = proposal.command.clone();
         let (reply, result) = oneshot::channel();
-        let auto = m.access.permits(&cmd);
         if tx
             .send(Event::Proposal(proposal, auto, reply))
             .await

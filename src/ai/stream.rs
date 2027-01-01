@@ -71,14 +71,36 @@ impl Reply {
     }
 
     pub fn delta(&mut self) -> Option<String> {
-        let trimmed = self.text.trim_start();
-        if trimmed.is_empty() {
+        let start = super::reply_start(&self.text);
+        if start.is_empty() {
             return None;
         }
+        // The fence and its language can arrive one character at a time.
+        // Keep ordinary code blocks streaming as soon as the header is known.
+        if ["```", "~~~"]
+            .iter()
+            .any(|s| s.starts_with(start) || start.starts_with(s))
+            && !start.contains('\n')
+        {
+            return None;
+        }
+        let trimmed = if let Some((_, body)) = super::open_fence(start) {
+            let body = body.trim_start();
+            if body.is_empty() {
+                return None;
+            }
+            body
+        } else {
+            start
+        };
         // Stream only the human-readable part of a potential command. Never
         // expose partial JSON as a runnable proposal or interpret a prefix.
         let markdown;
-        let visible = if let Some(obj) = trimmed.strip_prefix('{') {
+        let visible = if let Some(obj) = trimmed.strip_prefix('{')
+            && ["\"markdown\"", "\"command\""].iter().any(|key| {
+                let first = obj.trim_start();
+                key.starts_with(first) || first.starts_with(key)
+            }) {
             let field = obj
                 .trim_start()
                 .strip_prefix("\"markdown\"")?
@@ -117,6 +139,33 @@ impl Reply {
 }
 
 #[test]
+fn fragmented_fences_hide_only_the_command_envelope() {
+    for (source, expected) in [
+        (
+            "\u{feff} ```JSON\r\n{\"markdown\":\"检查\\n内存\",\"command\":\"pwd\"}\r\n```",
+            "检查\n内存",
+        ),
+        ("~~~\n{\"command\":\"pwd\",\"markdown\":\"目录\"}\n~~~", ""),
+        ("```sh\npwd\n```", "```sh\npwd\n```"),
+        (
+            "```json\n{\"example\":1}\n```",
+            "```json\n{\"example\":1}\n```",
+        ),
+    ] {
+        let mut stream = Reply::default();
+        let mut visible = String::new();
+        for c in source.chars() {
+            stream.text.push(c);
+            if let Some(delta) = stream.delta() {
+                visible.push_str(&delta);
+                assert!(expected.starts_with(&visible), "{visible}");
+            }
+        }
+        assert_eq!(visible, expected);
+    }
+}
+
+#[test]
 fn split_utf8_and_json_commands() -> Result<()> {
     let mut stream = Reply::default();
     let mut visible = String::new();
@@ -136,7 +185,13 @@ fn split_utf8_and_json_commands() -> Result<()> {
     assert_eq!(visible, "检查路径");
     stream.push(b"data: [DONE]\n\n")?;
     let answer = stream.finish()?;
-    assert_eq!(super::instruction(&answer).unwrap().command, "Get-Location");
+    assert_eq!(
+        super::instruction(&answer, super::Access::Manual)
+            .unwrap()
+            .0
+            .command,
+        "Get-Location"
+    );
     let mut broken = Reply::default();
     broken.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"incomplete\"}}]}\n\n")?;
     assert!(broken.finish().is_err());

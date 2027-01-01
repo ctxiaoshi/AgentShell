@@ -797,6 +797,87 @@ fn editor_protects_unsaved_changes_at_minimum_size() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn fenced_powershell_reply_renders_one_inline_action() -> Result<()> {
+    let cmd = "Get-CimInstance Win32_OperatingSystem | Select-Object @{n='Total(GB)';e={[math]::Round($_.TotalVisibleMemorySize/1MB,2)}}; Get-Process | Sort-Object WS -Descending | Select-Object -First 15 Name, Id | Format-Table -AutoSize";
+    let description = "读取物理内存总量，按工作集列出前 15 个进程。";
+    let object = serde_json::json!({"markdown":description, "command":cmd});
+    let content = format!("```json\n{object}\n```");
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut m = Model::default();
+    m.url = format!("http://{}/v1", server.local_addr()?);
+    m.name = "test".into();
+    let mock = tokio::spawn(async move {
+        let (mut socket, _) = server.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        let mut request = Vec::new();
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0);
+            request.extend_from_slice(&buf[..n]);
+            if let Some(j) = request.windows(4).position(|s| s == b"\r\n\r\n")
+                && serde_json::from_slice::<serde_json::Value>(&request[j + 4..]).is_ok()
+            {
+                break;
+            }
+        }
+        let response =
+            serde_json::json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]});
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.to_string().len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let (events, mut rx) = tokio::sync::mpsc::channel(8);
+    let task = tokio::spawn(async move {
+        remote::chat(
+            &events,
+            m,
+            "分析一下内存占用情况".into(),
+            String::new(),
+            String::new(),
+        )
+        .await
+    });
+    let Some(Message::Proposal(proposal, auto, reply)) =
+        tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?
+    else {
+        panic!("expected a command card, not a raw JSON answer");
+    };
+    assert!(!auto);
+    assert_eq!(proposal.markdown, description);
+    assert_eq!(proposal.command, cmd);
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let mut term = Terminal::default();
+    term.output(b"PS C:\\Users\\demo> ");
+    term.begin_question("分析一下内存占用情况");
+    term.propose(proposal, auto, reply);
+    assert!(term.awaiting() && requests.try_recv().is_err());
+    let text = term.context(8192);
+    assert!(text.contains(description) && !text.contains("\"markdown\""));
+    click_execute(&mut term, &tx);
+    let commands: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+        .filter_map(|r| {
+            if let Request::Data(b) = r {
+                Some(b)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(commands, [format!("{cmd}\r").into_bytes()]);
+    term.stop();
+    task.await??;
+    mock.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn streaming_reply_is_visible_before_http_finishes() -> Result<()> {
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let mut m = Model::default();
