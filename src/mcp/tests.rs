@@ -273,10 +273,8 @@ fn terminal_png_includes_output_without_draft() -> Result<()> {
     term.viewport = egui::vec2(760., 360.);
     term.options.style = crate::prompt::Style::Powerline;
     term.output(b"test@demo:~/project$ ");
-    term.answer(
-        "explain this",
-        "**AgentShell**\n\nCheck the output with \x60git status\x60.",
-    );
+    term.begin_question("explain this");
+    term.answer("**AgentShell**\n\nCheck the output with \x60git status\x60.");
     term.output(b"ls\r\n\x1b[32mmain.rs\x1b[0m    README.md\r\ntest@demo:~/project$ ");
     let png = render::png(term.snapshot())?;
     let mut reader = png::Decoder::new(std::io::Cursor::new(&png)).read_info()?;

@@ -214,6 +214,7 @@ pub struct Terminal {
     draft: (String, Vec<String>),
     index: usize,
     pending: bool,
+    executing: Option<Instant>,
     pub focus: bool,
     pub picking: bool,
     composing: bool,
@@ -229,6 +230,9 @@ fn color(c: Color, default: Color32) -> Color32 {
     match c {
         Color::Default => default,
         Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+        // ANSI 90 (bright black) is PowerShell's default parameter colour.
+        // Mapping it to ANSI 30 made it almost invisible against our background.
+        Color::Idx(8) if default == INK => Color32::from_rgb(170, 184, 205),
         Color::Idx(i @ 0..=15) => [
             Color32::from_gray(40),
             Color32::LIGHT_RED,
@@ -250,6 +254,36 @@ fn color(c: Color, default: Color32) -> Color32 {
 fn prompt(s: &str) -> bool {
     s.trim_end()
         .ends_with(['$', '#', '%', '>', '❯', '➜', 'λ', '➤', '›'])
+}
+
+// Draw only in the transcript UI. These dots never enter the PTY or AI context.
+fn show_activity(ui: &mut Ui, label: &str, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), (size * 1.6).max(24.)),
+        Sense::hover(),
+    );
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let phase = ui.input(|i| (i.time * 5.0) as f32);
+    let pen = ui.painter_at(rect);
+    for i in 0..3 {
+        let pulse = 0.5 + 0.5 * (phase - i as f32 * 1.1).sin();
+        let center = rect.left_center() + vec2(4. + 7. * i as f32, 1. - 2. * pulse);
+        pen.circle_filled(
+            center,
+            1.8 + pulse * 0.6,
+            ACCENT.gamma_multiply(0.4 + 0.6 * pulse),
+        );
+    }
+    pen.text(
+        rect.left_center() + vec2(28., 0.),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(markdown::reply_size(size).min(14.)),
+        crate::MUTED,
+    );
+    ui.ctx().request_repaint_after(Duration::from_millis(32));
 }
 // Only infer literal cd arguments, and only use them after a matching prompt.
 fn cd_target(command: &str, cwd: Option<&str>) -> Option<String> {
@@ -406,6 +440,7 @@ impl Default for Terminal {
             draft: Default::default(),
             index: 0,
             pending: true,
+            executing: None,
             focus: true,
             picking: false,
             composing: false,
@@ -417,6 +452,7 @@ impl Terminal {
     pub fn output(&mut self, data: &[u8]) {
         self.selection.grid = None;
         self.paths.reset();
+        let previous_cursor = self.vt.screen().cursor_position();
         self.vt.process(data);
         if std::mem::take(&mut self.vt.callbacks_mut().erased_history) {
             self.clear_history();
@@ -431,6 +467,14 @@ impl Terminal {
             .nth(r.into())
             .unwrap_or_default();
         self.pending = !prompt(&row);
+        if !self.pending
+            && !s.alternate_screen()
+            && (previous_cursor != (r, c)
+                || data.contains(&b'\n')
+                || self.vt.callbacks().exit.is_some())
+        {
+            self.executing = None;
+        }
         if let Some(clear) = &mut self.clear_echo {
             clear.saw_newline |= data.contains(&b'\n');
         }
@@ -506,6 +550,35 @@ impl Terminal {
     pub fn awaiting(&self) -> bool {
         self.offer.as_ref().is_some_and(|p| !p.0)
     }
+    fn activity(&self) -> Option<&'static str> {
+        if self.vt.screen().alternate_screen() || self.offer.is_some() {
+            return None;
+        }
+        if let Some(run) = &self.running {
+            return Some(if run.done {
+                "正在分析结果"
+            } else {
+                "正在执行命令"
+            });
+        }
+        if self.pending
+            && self
+                .executing
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(180))
+        {
+            return Some("正在执行命令");
+        }
+        if !self.busy {
+            return None;
+        }
+        Some(if self.streaming {
+            "正在回答"
+        } else if matches!(self.parts.back(), Some(Part::Command(_, "已发送至终端"))) {
+            "正在分析结果"
+        } else {
+            "等待模型回复"
+        })
+    }
     pub fn directory(&self) -> Option<&str> {
         self.cwd.as_deref()
     }
@@ -550,6 +623,7 @@ impl Terminal {
             .map(|(r, c)| format!("\x1b[{};{}R", r + 1, c + 1).into_bytes())
     }
     pub fn disconnected(&mut self) {
+        self.executing = None;
         self.clear_echo = None;
         self.vt.callbacks_mut().directory = None;
         self.cwd = None;
@@ -793,6 +867,9 @@ impl Terminal {
         let last = self.prompt_line();
         let mut body = self.live();
         if question.is_empty() {
+            if body.trim_end() == last.trim_end() {
+                return;
+            }
             if let Some(prefix) = body.trim_end().strip_suffix(last.trim_end()) {
                 body = prefix.trim_end().into();
             }
@@ -823,9 +900,14 @@ impl Terminal {
             }
         }
     }
-    pub fn append_answer(&mut self, q: &str, chunk: &str) {
+    pub fn begin_question(&mut self, question: &str) {
+        self.freeze(question);
+        self.busy = true;
+    }
+    pub fn append_answer(&mut self, chunk: &str) {
         if !self.streaming {
-            self.freeze(q);
+            // Only output produced since submission (e.g. an agent command).
+            self.freeze("");
             self.parts.push_back(Part::Reply(String::new()));
             self.streaming = true;
         }
@@ -837,7 +919,7 @@ impl Terminal {
             );
         }
     }
-    fn finish_reply(&mut self, q: &str, text: &str) {
+    fn finish_reply(&mut self, text: &str) {
         if self.streaming
             && let Some(Part::Reply(partial)) = self.parts.back_mut()
         {
@@ -847,23 +929,20 @@ impl Terminal {
                 partial.clear();
             }
         }
-        self.append_answer(q, text);
+        self.append_answer(text);
         self.streaming = false;
     }
-    pub fn answer(&mut self, q: &str, a: &str) {
-        self.finish_reply(q, a);
+    pub fn answer(&mut self, a: &str) {
+        self.finish_reply(a);
         self.busy = false;
         self.focus = true;
     }
-    pub fn propose(&mut self, q: &str, proposal: ai::Command, auto: bool, reply: ResultTx) {
-        self.finish_reply(
-            q,
-            if proposal.markdown.is_empty() {
-                "在当前终端执行以下命令。"
-            } else {
-                &proposal.markdown
-            },
-        );
+    pub fn propose(&mut self, proposal: ai::Command, auto: bool, reply: ResultTx) {
+        self.finish_reply(if proposal.markdown.is_empty() {
+            "在当前终端执行以下命令。"
+        } else {
+            &proposal.markdown
+        });
         self.parts.push_back(Part::Command(proposal.command, ""));
         self.offer = Some((auto, reply));
     }
@@ -988,6 +1067,7 @@ impl Terminal {
     fn submitted(&mut self, prompt: &str, command: &str) {
         self.vt.callbacks_mut().directory = None;
         self.cd_target = cd_target(command, self.directory());
+        self.executing = (!command.trim().is_empty()).then(Instant::now);
         // Some terminfo entries only send ED 2, which leaves scrollback intact.
         self.clear_echo = None;
         if (command.trim().eq_ignore_ascii_case("clear")
@@ -1326,14 +1406,32 @@ impl Terminal {
                 if !self.back.is_empty() {
                     self.transcript_rows(ui, &self.back, line, &mut echoes);
                 }
-                let live = self.layout_rows(
-                    ui,
-                    ui.available_rect_before_wrap(),
-                    vec2(cell, line),
-                    &mut echoes,
-                    shell.is_some(),
-                );
-                action = self.grid(ui, tx, active, vec2(cell, line), live, shell.as_ref());
+                let activity = self.activity();
+                // A fresh prompt is not editable while the model is working.
+                // Use its place for feedback without hiding live command output.
+                let only_prompt = activity.is_some()
+                    && self.busy
+                    && !self.direct()
+                    && self.vt.screen().cursor_position().0 as usize == self.hidden_rows
+                    && self
+                        .vt
+                        .screen()
+                        .rows(0, cols)
+                        .skip(self.hidden_rows + 1)
+                        .all(|row| row.is_empty());
+                if !only_prompt {
+                    let live = self.layout_rows(
+                        ui,
+                        ui.available_rect_before_wrap(),
+                        vec2(cell, line),
+                        &mut echoes,
+                        shell.is_some(),
+                    );
+                    action = self.grid(ui, tx, active, vec2(cell, line), live, shell.as_ref());
+                }
+                if let Some(label) = activity {
+                    show_activity(ui, label, self.size);
+                }
                 if follow_input {
                     ui.scroll_to_cursor(Some(Align::BOTTOM));
                 }
@@ -1421,7 +1519,8 @@ impl Terminal {
                 }
                 if !cell.is_wide_continuation()
                     && let Some(color) = chars.next()
-                    && cell.fgcolor() == Color::Default
+                    && (cell.fgcolor() == Color::Default
+                        || (color == crate::commands::FLAG && cell.bgcolor() == Color::Default))
                     && !cell.inverse()
                 {
                     fg = color;
@@ -1710,6 +1809,117 @@ impl Terminal {
 }
 
 #[test]
+fn dark_powershell_flags_are_readable_in_native_and_styled_rows() {
+    let ctx = Context::default();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    for style in [crate::prompt::Style::Native, crate::prompt::Style::Minimal] {
+        let mut t = Terminal::default();
+        t.options.style = style;
+        t.output(b"PS C:\\Program Files> ");
+        t.line = "git -v --help".into();
+        t.execute(&tx);
+        t.output(b"git \x1b[90m-v \x1b[38;2;30;30;30m--help\x1b[m\r\nPS C:\\Program Files> ");
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(860., 400.))),
+                ..Default::default()
+            },
+            |ui| {
+                t.show(ui, &tx, true);
+            },
+        );
+        let flags: String = out
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text)
+                    if text
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .any(|s| s.format.color == crate::commands::FLAG) =>
+                {
+                    Some(text.galley.job.text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        out.textures_delta.clear();
+        assert_eq!(flags, "-v--help", "{style:?}");
+    }
+    assert!(color(Color::Idx(8), INK).r() >= 160);
+}
+
+#[test]
+fn inline_feedback_follows_the_active_turn_without_entering_history() {
+    let ctx = Context::default();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut t = Terminal::default();
+    t.output(b"dev@box:~$ ");
+    let frame = |term: &mut Terminal| {
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(840., 600.))),
+                ..Default::default()
+            },
+            |ui| {
+                term.show(ui, &tx, true);
+            },
+        );
+        let labels: String = out
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        out.textures_delta.clear();
+        labels
+    };
+    t.begin_question("显示当前目录");
+    let waiting = frame(&mut t);
+    assert!(
+        waiting.contains("显示当前目录") && waiting.contains("等待模型回复"),
+        "{waiting}"
+    );
+    t.append_answer("查看路径");
+    let partial = frame(&mut t);
+    assert!(partial.contains("正在回答") && partial.matches("显示当前目录").count() == 1);
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    t.propose(
+        ai::Command {
+            command: "pwd".into(),
+            markdown: "查看路径".into(),
+        },
+        false,
+        reply,
+    );
+    assert!(t.activity().is_none());
+    t.decide(&tx, true);
+    assert!(frame(&mut t).contains("正在执行命令"));
+    t.output(b"pwd\r\n/home/dev\r\ndev@box:~$ ");
+    assert!(frame(&mut t).contains("正在分析结果"));
+    t.running.as_mut().unwrap().last -= Duration::from_millis(300);
+    t.tick();
+    t.answer("已完成");
+    assert!(t.activity().is_none());
+    let history = t.context(8192);
+    assert_eq!(history.matches("显示当前目录").count(), 1);
+    assert!(!history.contains("等待模型回复") && !history.contains("正在"));
+    t.line = "sleep 5".into();
+    t.execute(&tx);
+    t.executing = Some(Instant::now() - Duration::from_secs(1));
+    t.output(b"sleep 5\r\n");
+    assert!(frame(&mut t).contains("正在执行命令"));
+    t.output(b"\x1b[?1049h");
+    assert!(t.activity().is_none());
+    t.output(b"\x1b[?1049ldev@box:~$ ");
+    assert!(t.activity().is_none());
+}
+
+#[test]
 fn transcript() {
     let mut t = Terminal::default();
     t.output(b"dev@host:~$ ");
@@ -1717,7 +1927,8 @@ fn transcript() {
     t.output(b"sudo ls\r\nPassword: ");
     assert!(t.pending);
     t.output(b"\r\n\x1b[31merror\x1b[0m\r\ndev@host:~$ ");
-    t.answer("why", "\x1b[2Jresult");
+    t.begin_question("why");
+    t.answer("\x1b[2Jresult");
     let c = t.context(12000);
     assert!(c.contains("error") && c.contains("result") && !c.contains('\x1b'));
 }
@@ -1876,15 +2087,15 @@ fn proposal_policy_keeps_the_pty_exclusive() {
         command: "pwd".into(),
         markdown: "**位置**".into(),
     };
-    term.busy = true;
+    term.begin_question("查看目录");
     let (reply, mut answer) = tokio::sync::oneshot::channel();
-    term.propose("查看目录", command(), false, reply);
+    term.propose(command(), false, reply);
     frame(&mut term, true);
     assert!(rx.try_recv().is_err());
     term.decide(&send, false);
     assert!(answer.try_recv().unwrap().is_none());
     let (reply, _result) = tokio::sync::oneshot::channel();
-    term.propose("查看目录", command(), true, reply);
+    term.propose(command(), true, reply);
     frame(&mut term, false);
     assert!(rx.try_recv().is_err());
     frame(&mut term, true);
@@ -1894,7 +2105,7 @@ fn proposal_policy_keeps_the_pty_exclusive() {
     term.stop();
     term.output(b"sudo ls\r\nPassword: ");
     let (reply, _pending) = tokio::sync::oneshot::channel();
-    term.propose("查看目录", command(), true, reply);
+    term.propose(command(), true, reply);
     frame(&mut term, true);
     assert!(rx.try_recv().is_err());
 }
@@ -2059,9 +2270,8 @@ fn inline_single_click_execution() {
         draw(term, mouse(false), button).0
     };
     let (reply, _result) = tokio::sync::oneshot::channel();
-    term.busy = true;
+    term.begin_question("查看工作目录");
     term.propose(
-        "查看工作目录",
         ai::Command {
             command: "pwd".into(),
             markdown: "当前路径".into(),
@@ -2201,7 +2411,8 @@ fn clear_removes_scrollback_and_ai_but_keeps_shell_and_recall() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     t.options.style = crate::prompt::Style::Powerline;
     t.output(b"old text\r\ndev@box:~$ ");
-    t.answer("question", "old reply");
+    t.begin_question("question");
+    t.answer("old reply");
     t.output("older\r\n".repeat(50).as_bytes());
     t.output(b"\x1b[?2004hdev@box:~$ ");
     assert!(t.context(16384).contains("old reply") && !t.back.is_empty());
@@ -2262,7 +2473,8 @@ fn failed_clear_keeps_real_output() {
 fn erase_saved_lines_respects_alternate_screen_and_ssh_chunk_boundaries() {
     let mut t = Terminal::default();
     t.output(b"dev@box:~$ ");
-    t.answer("test", "retained");
+    t.begin_question("test");
+    t.answer("retained");
     t.output("before\r\n".repeat(50).as_bytes());
     t.output(b"\x1b[?1049h\x1b[H\x1b[2J\x1b[3J\x1b[?1049l");
     assert!(t.context(16384).contains("retained") && !t.back.is_empty());
@@ -2288,7 +2500,8 @@ fn powershell_padded_history_keeps_the_prompt_on_its_own_row() {
         .replacen(r"PS C:\work> ", "", 1)
         .as_bytes(),
     );
-    t.answer("question", "answer");
+    t.begin_question("question");
+    t.answer("answer");
     assert!(
         t.context(4096).contains("PS C:\\work> pwd\nPath\n----\n"),
         "{:?}",
@@ -2308,10 +2521,9 @@ fn powershell_redraw_after_inline_answer_preserves_commands_and_theme() {
     t.output(b"\x1b[93mpwd\x1b[m\r\nPath\r\n----\r\nC:\\work\r\n\r\nPS C:\\work> ");
     assert_eq!(t.echoes.front().unwrap().text, r"PS C:\work> pwd");
     let (reply, _result) = tokio::sync::oneshot::channel();
-    t.busy = true;
-    t.append_answer("检查目录", "检查");
+    t.begin_question("检查目录");
+    t.append_answer("检查");
     t.propose(
-        "检查目录",
         ai::Command {
             command: "Get-Location".into(),
             markdown: "检查目录信息".into(),
@@ -2410,7 +2622,8 @@ fn submitted_prompts_keep_their_own_metrics_on_screen_in_scrollback_and_around_a
     t.output("more\r\n".repeat(32).as_bytes());
     t.output(b"dev@box:~/app$ ");
     check(frame(&mut t));
-    t.answer("question", "reply");
+    t.begin_question("question");
+    t.answer("reply");
     check(frame(&mut t));
     let raw = t.context(16384);
     assert_eq!(raw.matches("dev@box:~/app$ pwd").count(), 2);

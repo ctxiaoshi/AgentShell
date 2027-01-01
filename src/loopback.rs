@@ -308,8 +308,8 @@ async fn ssh_sftp_and_assistant() -> Result<()> {
                 Message::Proposal(cmd, auto, reply) => {
                     assert!(!auto);
                     assert_eq!(cmd.command, "pwd");
-                    term.busy = true;
-                    term.propose("所在目录", cmd, auto, reply);
+                    term.begin_question("所在目录");
+                    term.propose(cmd, auto, reply);
                     assert!(term.awaiting());
                     click_execute(&mut term, &conn.send);
                     assert!(!term.awaiting(), "one inline click must finish approval");
@@ -822,20 +822,21 @@ async fn streaming_reply_is_visible_before_http_finishes() -> Result<()> {
     });
     let mut t = Terminal::default();
     t.output(b"dev@host:~$ ");
-    t.busy = true;
+    t.begin_question("提问");
+    assert!(t.context(4096).contains("提问"));
     let Some(Message::Delta(first)) =
         tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?
     else {
         panic!("missing first delta")
     };
-    t.append_answer("提问", &first);
+    t.append_answer(&first);
     assert!(t.busy && t.context(4096).contains("**第一段") && !task.is_finished());
     resume.send(()).unwrap();
     let Some(Message::Delta(second)) = rx.recv().await else {
         panic!("missing second delta")
     };
-    t.append_answer("提问", &second);
-    t.answer("提问", &task.await??);
+    t.append_answer(&second);
+    t.answer(&task.await??);
     mock.await?;
     let result = t.context(4096);
     assert_eq!(result.matches("提问").count(), 1);
@@ -1012,7 +1013,8 @@ async fn context_menus_target_one_ssh_tab_even_when_the_host_is_shared() -> Resu
     assert_eq!(viewport, app.sess.term.viewport);
     let first = app.sess.conn.as_ref().unwrap().send.clone();
     app.sess.term.line = "original draft".into();
-    app.sess.term.answer("question", "original reply");
+    app.sess.term.begin_question("question");
+    app.sess.term.answer("original reply");
     let tab = pos2(285., 23.);
     choose(&mut app, tab, "复制标签页");
     assert_eq!(app.sess.tab, 2);

@@ -3,7 +3,7 @@ use eframe::egui::{Color32, FontId, TextFormat, text::LayoutJob};
 use std::{collections::HashSet, sync::LazyLock};
 
 const VALID: Color32 = Color32::from_rgb(111, 232, 176);
-const FLAG: Color32 = Color32::from_rgb(119, 189, 255);
+pub(super) const FLAG: Color32 = Color32::from_rgb(139, 218, 255);
 const OP: Color32 = Color32::from_rgb(243, 191, 115);
 const BUILTINS: &str = "cd pwd alias bg break command continue echo eval exec exit export false fg getopts hash jobs kill printf read readonly return set shift test times trap true type ulimit umask unalias unset wait";
 
@@ -131,7 +131,13 @@ pub fn prompt_end(line: &str) -> Option<usize> {
     for (i, c) in line.char_indices() {
         if "$#%>❯➜λ➤›".contains(c) && line[i + c.len_utf8()..].starts_with(' ') {
             let prefix = &line[..i];
-            if i == 0 || prefix.contains('@') || (c != '%' && !prefix.contains(char::is_whitespace))
+            if i == 0
+                || prefix.contains('@')
+                || (c != '%' && !prefix.contains(char::is_whitespace))
+                || (c == '>'
+                    && prefix
+                        .strip_prefix("PS ")
+                        .is_some_and(crate::prompt::windows_path))
             {
                 return Some(i + c.len_utf8() + 1);
             }

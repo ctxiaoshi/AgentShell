@@ -1082,7 +1082,6 @@ impl App {
                         self.sess.request(Request::Stop);
                         self.sess.term.stop();
                     }
-                    ui.add(Spinner::new().size(16.));
                 }
                 if !wrap_tabs && self.sess.has_tab() && ui.available_width() >= 54. {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

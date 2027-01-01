@@ -633,6 +633,8 @@ async fn enter_sends_question_once_without_review() -> Result<()> {
     app.sess.term.refs.push("/tmp/app.log".into());
     app.action(Action::Submit(Route::Ask));
     assert!(app.sess.term.busy && app.sess.term.line.is_empty());
+    let visible = app.sess.term.context(4096);
+    assert_eq!(visible.matches("检查 @/tmp/app.log").count(), 1);
     let Request::Ask {
         question,
         history,
@@ -644,10 +646,12 @@ async fn enter_sends_question_once_without_review() -> Result<()> {
     };
     assert_eq!(model.name, "test");
     assert_eq!(question, "检查 @/tmp/app.log");
-    assert!(history.contains("recent error"));
+    assert!(history.contains("recent error") && !history.contains(&question));
     assert_eq!(paths, ["/tmp/app.log"]);
     app.action(Action::Submit(Route::Ask));
     assert!(rx.try_recv().is_err());
+    app.sess.term.stop();
+    assert_eq!(app.sess.term.context(4096).matches(&question).count(), 1);
     Ok(())
 }
 

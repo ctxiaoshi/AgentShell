@@ -89,7 +89,8 @@ async fn local_interactive_session() -> anyhow::Result<()> {
     assert!(app.background.is_empty());
     if cfg!(windows) && shell != "CMD" {
         app.sess.term.options.style = crate::prompt::Style::Powerline;
-        app.sess.term.answer("test", "reply");
+        app.sess.term.begin_question("test");
+        app.sess.term.answer("reply");
         app.sess.term.line = "Get-Location".into();
         app.action(Action::Submit(Route::Shell));
         wait(&mut app, |s| {

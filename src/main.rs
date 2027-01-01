@@ -148,7 +148,6 @@ struct Session {
     usage: Option<remote::Usage>,
     measuring: bool,
     waiting: std::collections::VecDeque<Dialog>,
-    question: String,
     working: bool,
 }
 impl Session {
@@ -295,18 +294,17 @@ impl Session {
                 }
                 Message::Delta(chunk) => {
                     if self.term.busy {
-                        self.term.append_answer(&self.question, &chunk);
+                        self.term.append_answer(&chunk);
                     }
                 }
                 Message::Answer(a) => {
                     if self.term.busy {
-                        self.term.answer(&self.question, &a)
+                        self.term.answer(&a)
                     }
                 }
                 Message::Proposal(cmd, auto, reply) => {
                     if self.term.busy {
-                        self.term
-                            .propose(&std::mem::take(&mut self.question), cmd, auto, reply);
+                        self.term.propose(cmd, auto, reply);
                     }
                 }
                 Message::Files(event) => {
@@ -581,8 +579,8 @@ impl App {
                     self.sess.notice = "连接已关闭，提问未发送".into();
                     return;
                 }
-                self.sess.question = t.line.clone();
-                t.busy = true;
+                let question = std::mem::take(&mut t.line);
+                t.begin_question(&question);
                 t.reset_line();
             }
         }
