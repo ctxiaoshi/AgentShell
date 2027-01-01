@@ -175,3 +175,9 @@ Rust 原生本地与 SSH 终端。界面采用 egui / eframe，终端使用 VT10
 构建结果在 `target/release/agentshell.exe`（Windows）或 `target/release/agentshell`（Linux 和 macOS）。
 
 推送与 Cargo.toml 版本匹配的 `v主版本.次版本.修订号` 标签会触发 GitHub Actions 发布。Windows x64 为必需产物，其余平台构建成功后随同发布。每次发布附带 `SHA256SUMS.txt`。
+
+## 许可证
+
+本项目采用 [MIT + No Claude（MITNC-1.0）](LICENSE)。除第 2 条列明的 Anthropic 及其他被排除方外，其他用户可以商用。再分发时请保留版权声明和完整许可条款，包括第 2 条的限制。
+
+[JetBrains Mono](assets/fonts/OFL.txt) 和 [Kubai Icons](assets/kubai/LICENSE) 分别沿用 SIL 开放字体许可证和 MIT 许可证。

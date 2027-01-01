@@ -99,6 +99,7 @@ jobs:
             for asset in AgentShell-*; do
               case "$asset" in
                 *windows-x64.exe) label="Windows x64" ;;
+                AgentShell-LICENSE.txt) label="许可证（MITNC-1.0）" ;;
                 *linux-x64.tar.gz) label="Linux x64" ;;
                 *linux-arm64.tar.gz) label="Linux ARM64" ;;
                 *macos-arm64.zip) label="macOS Apple 芯片" ;;

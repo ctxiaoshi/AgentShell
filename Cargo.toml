@@ -2,6 +2,7 @@
 name = "agentshell"
 version = "0.1.0"
 edition = "2024"
+license-file = "LICENSE"
 
 [dependencies]
 portable-pty = { version = "0.9", default-features = false }
