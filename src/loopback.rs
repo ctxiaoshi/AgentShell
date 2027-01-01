@@ -797,6 +797,53 @@ fn editor_protects_unsaved_changes_at_minimum_size() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn streaming_reply_is_visible_before_http_finishes() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut m = Model::default();
+    m.url = format!("http://{}/v1", server.local_addr()?);
+    m.name = "test".into();
+    let (resume, wait) = oneshot::channel();
+    let mock = tokio::spawn(async move {
+        let (mut socket, _) = server.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.windows(13).any(|s| s == br#""stream":true"#) {
+            let mut buf = [0; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0);
+            request.extend_from_slice(&buf[..n]);
+        }
+        socket.write_all("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"**第一段\"}}]}\n\n".as_bytes()).await.unwrap();
+        wait.await.unwrap();
+        socket.write_all("data: {\"choices\":[{\"delta\":{\"content\":\"完成**\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n".as_bytes()).await.unwrap();
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let task = tokio::spawn(async move {
+        remote::chat(&tx, m, "test".into(), String::new(), String::new()).await
+    });
+    let mut t = Terminal::default();
+    t.output(b"dev@host:~$ ");
+    t.busy = true;
+    let Some(Message::Delta(first)) =
+        tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?
+    else {
+        panic!("missing first delta")
+    };
+    t.append_answer("提问", &first);
+    assert!(t.busy && t.context(4096).contains("**第一段") && !task.is_finished());
+    resume.send(()).unwrap();
+    let Some(Message::Delta(second)) = rx.recv().await else {
+        panic!("missing second delta")
+    };
+    t.append_answer("提问", &second);
+    t.answer("提问", &task.await??);
+    mock.await?;
+    let result = t.context(4096);
+    assert_eq!(result.matches("提问").count(), 1);
+    assert_eq!(result.matches("**第一段完成**").count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn model_retries_rejected_limits_and_preserves_long_answers() -> Result<()> {
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let mut m = Model::default();
@@ -805,7 +852,7 @@ async fn model_retries_rejected_limits_and_preserves_long_answers() -> Result<()
     m.output_tokens = Some(8192);
     let mock = tokio::spawn(async move {
         let mut previous = 0;
-        for i in 0..3 {
+        for i in 0..4 {
             let (mut stream, _) = server.accept().await.unwrap();
             let mut buf = Vec::new();
             let body = loop {
@@ -820,15 +867,17 @@ async fn model_retries_rejected_limits_and_preserves_long_answers() -> Result<()
                 }
             };
             let len = body["messages"][1]["content"].as_str().unwrap().len();
+            assert_eq!(body.get("stream").is_some(), i == 0);
             let (status, reply) = match i {
-                0 => {
+                0 => ("400 Bad Request", "stream not supported".into()),
+                1 => {
                     assert_eq!(body["max_tokens"], 8192);
                     (
                         "400 Bad Request",
                         "unsupported parameter max_tokens".to_string(),
                     )
                 }
-                1 => {
+                2 => {
                     assert_eq!(body["max_completion_tokens"], 8192);
                     previous = len;
                     ("400 Bad Request", "context_length_exceeded".to_string())
@@ -843,7 +892,8 @@ async fn model_retries_rejected_limits_and_preserves_long_answers() -> Result<()
         }
     });
     let mut b = ai::Budget::new(&m)?;
-    let text = ai::ask(&m, &mut b, &"hello world ".repeat(300)).await?;
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let text = ai::ask(&m, &mut b, &"hello world ".repeat(300), &tx).await?;
     mock.await?;
     assert_eq!(text.len(), 36000);
     Ok(())

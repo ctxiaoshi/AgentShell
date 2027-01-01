@@ -88,6 +88,22 @@ async fn local_interactive_session() -> anyhow::Result<()> {
     app.close_tab(new);
     assert!(app.background.is_empty());
     if cfg!(windows) && shell != "CMD" {
+        app.sess.term.options.style = crate::prompt::Style::Powerline;
+        app.sess.term.answer("test", "reply");
+        app.sess.term.line = "Get-Location".into();
+        app.action(Action::Submit(Route::Shell));
+        wait(&mut app, |s| {
+            !s.term.direct() && s.term.context(4096).contains("----")
+        })
+        .await;
+        let output = app.sess.term.context(4096);
+        let live = output.rsplit_once("reply\n").unwrap().1;
+        assert!(
+            live.contains("> Get-Location")
+                && !live.contains("\n\n\n")
+                && !live.contains("Git pull"),
+            "{live:?}"
+        );
         for clear in ["clear", "cls", "Clear-Host"] {
             app.sess.term.line = clear.into();
             app.action(Action::Submit(Route::Shell));

@@ -115,6 +115,16 @@ impl Commands {
         });
         job
     }
+
+    // Attachments override command routing, even for a path containing spaces
+    // or operators. Do not run those questions through the shell tokenizer.
+    pub fn input_job(&self, s: &str, size: f32, question: bool) -> LayoutJob {
+        if question {
+            LayoutJob::simple_singleline(s.into(), FontId::monospace(size), ACCENT)
+        } else {
+            self.job(s, size)
+        }
+    }
 }
 
 pub fn prompt_end(line: &str) -> Option<usize> {
@@ -128,6 +138,21 @@ pub fn prompt_end(line: &str) -> Option<usize> {
         }
     }
     None
+}
+
+#[test]
+fn attachment_input_never_marks_prose_as_a_missing_command() {
+    let mut commands = Commands::parse(b"git\n");
+    commands.mark_unknown = true;
+    let text = r"@C:\Program Files\日志.txt 帮忙分析这个错误 | 找一下原因";
+    let input = commands.input_job(text, 14., true);
+    assert_eq!(input.text, text);
+    assert!(input.sections.iter().all(|s| s.format.color == ACCENT));
+    let cmd = commands.input_job("unknown-executable", 14., false);
+    assert_eq!(
+        cmd.sections[0].format.color,
+        Color32::from_rgb(255, 136, 136)
+    );
 }
 
 #[test]

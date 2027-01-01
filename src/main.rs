@@ -293,6 +293,11 @@ impl Session {
                     }
                     self.notice = msg;
                 }
+                Message::Delta(chunk) => {
+                    if self.term.busy {
+                        self.term.append_answer(&self.question, &chunk);
+                    }
+                }
                 Message::Answer(a) => {
                     if self.term.busy {
                         self.term.answer(&self.question, &a)

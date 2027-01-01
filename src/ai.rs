@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{sync::LazyLock, time::Duration};
+mod stream;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Route {
@@ -97,17 +98,26 @@ fn request_body(model: &Model, prompt: &str, legacy: bool) -> Value {
     }
     body
 }
-pub async fn ask(model: &Model, budget: &mut Budget, prompt: &str) -> Result<String> {
+pub async fn ask(
+    model: &Model,
+    budget: &mut Budget,
+    prompt: &str,
+    events: &crate::remote::Tx,
+) -> Result<String> {
     let url = endpoint(model)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut switched = false;
+    let mut streaming = true;
     let mut reductions = 0;
     loop {
         let input = budget.fit(prompt)?;
-        let body = request_body(model, &input, budget.legacy_output);
+        let mut body = request_body(model, &input, budget.legacy_output);
+        if streaming {
+            body["stream"] = json!(true);
+        }
         let mut req = client.post(url.clone()).json(&body);
         if !model.key.trim().is_empty() {
             req = req.bearer_auth(model.key.trim())
@@ -115,12 +125,57 @@ pub async fn ask(model: &Model, budget: &mut Budget, prompt: &str) -> Result<Str
         let mut res = req.send().await?;
         let status = res.status();
         let mut buf = Vec::new();
+        let mut bytes = 0usize;
+        let mut stream = stream::Reply::default();
+        let mut sse = false;
         while let Some(chunk) = res.chunk().await? {
-            ensure!(buf.len() + chunk.len() <= 8 << 20, "模型响应超过 8 MB");
+            bytes += chunk.len();
+            ensure!(bytes <= 8 << 20, "模型响应超过 8 MB");
             buf.extend_from_slice(&chunk);
+            // Some compatible servers ignore stream=true, or omit Content-Type.
+            if status.is_success() && !sse {
+                sse = buf
+                    .iter()
+                    .find(|b| !b.is_ascii_whitespace())
+                    .is_some_and(|b| *b != b'{');
+            }
+            if sse {
+                stream.push(&buf)?;
+                buf.clear();
+                if let Some(text) = stream.delta() {
+                    events
+                        .send(crate::remote::Event::Delta(text))
+                        .await
+                        .context("终端已关闭")?;
+                }
+                if stream.done {
+                    break;
+                }
+            }
+        }
+        if sse {
+            return stream.finish();
         }
         if matches!(status.as_u16(), 400 | 422) {
             let err = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+            if streaming
+                && err.contains("stream")
+                && [
+                    "unsupported",
+                    "not supported",
+                    "unknown parameter",
+                    "not permitted",
+                    "unexpected keyword",
+                    "unrecognized",
+                    "must be false",
+                    "extra inputs",
+                ]
+                .iter()
+                .any(|p| err.contains(p))
+            {
+                streaming = false;
+                continue;
+            }
             let param = if budget.legacy_output {
                 "max_tokens"
             } else {

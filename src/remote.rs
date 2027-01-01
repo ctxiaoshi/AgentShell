@@ -47,6 +47,7 @@ pub enum Event {
     Stats(Stats),
     Files(Change),
     Error(String),
+    Delta(String),
     Answer(String),
     Proposal(ai::Command, bool, oneshot::Sender<Option<String>>),
     End(String),
@@ -86,7 +87,7 @@ impl Connection {
         Self { send, events, task }
     }
 }
-type Tx = mpsc::Sender<Event>;
+pub(super) type Tx = mpsc::Sender<Event>;
 struct Handler {
     pin: String,
     tx: Tx,
@@ -442,7 +443,7 @@ pub(super) async fn chat(
     })
     .await??;
     for turn in 0..=5 {
-        let answer = ai::ask(&m, &mut budget, &prompt).await?;
+        let answer = ai::ask(&m, &mut budget, &prompt, tx).await?;
         let Some(proposal) = ai::instruction(&answer) else {
             return Ok(answer);
         };

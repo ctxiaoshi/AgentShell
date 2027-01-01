@@ -17,12 +17,33 @@ use std::{
 type ResultTx = tokio::sync::oneshot::Sender<Option<String>>;
 struct Run {
     prompt: String,
+    windows_row: Option<u16>,
     capture: Parser,
     reply: ResultTx,
     seen_line: bool,
     done: bool,
     start: Instant,
     last: Instant,
+}
+
+// ConPTY sometimes pads a table or an echoed command to the last cell and
+// relies on auto-wrap. Separate those rows when archiving the styled history.
+fn windows_text(s: &vt100::Screen, skip: usize) -> String {
+    let mut text = String::new();
+    let cursor = usize::from(s.cursor_position().0);
+    for (i, row) in s.rows(0, s.size().1).enumerate().skip(skip) {
+        let padded = i != cursor && row.ends_with("  ");
+        text.push_str(if padded {
+            row.trim_end_matches(' ')
+        } else {
+            &row
+        });
+        if padded || !s.row_wrapped(i as u16) {
+            text.push('\n');
+        }
+    }
+    text.truncate(text.trim_end_matches('\n').len());
+    text
 }
 type Point = (u16, u16);
 #[derive(Default)]
@@ -128,6 +149,7 @@ impl Selection {
 #[derive(Clone)]
 struct Echo {
     text: String,
+    question: bool,
     prefix: usize,
     col: u16,
     shell: crate::prompt::Prompt,
@@ -171,7 +193,11 @@ pub struct Terminal {
     echo_pending: bool,
     clear_echo: Option<ClearEcho>,
     parts: VecDeque<Part>,
+    streaming: bool,
     back: String,
+    // Rows reserved for ConPTY's absolute coordinates after an inline reply.
+    padding: usize,
+    hidden_rows: usize,
     ignore_scroll_tail: bool,
     dirty: bool,
     running: Option<Run>,
@@ -354,7 +380,10 @@ impl Default for Terminal {
             paths: Default::default(),
             size: 14.,
             parts: VecDeque::new(),
+            streaming: false,
             back: String::new(),
+            padding: 0,
+            hidden_rows: 0,
             dirty: true,
             running: None,
             offer: None,
@@ -446,7 +475,8 @@ impl Terminal {
         }
         if let Some(run) = &mut self.running {
             run.capture.process(data);
-            run.seen_line |= data.contains(&b'\n');
+            run.seen_line |=
+                data.contains(&b'\n') || run.windows_row.is_some_and(|start| r != start);
             run.last = Instant::now();
             let prefix = run
                 .prompt
@@ -558,13 +588,47 @@ impl Terminal {
         s.set_scrollback(0);
         groups.reverse();
         self.back = groups.join("\n");
+        self.hidden_rows = 0;
+        if self.padding > 0 && !s.alternate_screen() {
+            let skip = offset
+                .min(self.padding)
+                .min(self.back.bytes().take_while(|&b| b == b'\n').count());
+            self.back.drain(..skip);
+            let visible = self
+                .padding
+                .saturating_sub(offset)
+                .min(s.cursor_position().0.into());
+            self.hidden_rows = s
+                .rows(0, cols)
+                .take(visible)
+                .take_while(|row| row.is_empty())
+                .count();
+            if self.hidden_rows < self.padding.saturating_sub(offset) {
+                self.padding = offset + self.hidden_rows;
+            }
+        }
+    }
+    fn visible_screen(&self) -> String {
+        if !self.vt.screen().alternate_screen()
+            && self.cwd.as_deref().is_some_and(crate::prompt::windows_path)
+        {
+            return windows_text(self.vt.screen(), self.hidden_rows);
+        }
+        let mut text = self.vt.screen().contents();
+        let skip = text
+            .bytes()
+            .take(self.hidden_rows)
+            .take_while(|&b| b == b'\n')
+            .count();
+        text.drain(..skip);
+        text
     }
     fn live(&mut self) -> String {
         self.backfill();
         if self.back.is_empty() {
-            self.vt.screen().contents()
+            self.visible_screen()
         } else {
-            format!("{}\n{}", self.back, self.vt.screen().contents())
+            format!("{}\n{}", self.back, self.visible_screen())
         }
     }
     pub fn context(&mut self, limit: usize) -> String {
@@ -582,9 +646,10 @@ impl Terminal {
         ai::tail(&sources.join("\n"), limit).to_owned()
     }
     pub fn screen_text(&mut self, lines: Option<usize>) -> String {
+        self.backfill();
         let s = self.vt.screen();
         if lines.is_none() && (s.alternate_screen() || self.parts.is_empty()) {
-            return s.contents();
+            return self.visible_screen();
         }
         let count = lines.unwrap_or(usize::from(s.size().0)).max(1);
         let text = if s.alternate_screen() {
@@ -611,6 +676,7 @@ impl Terminal {
             parts: self.parts.clone(),
             echoes: self.echoes.clone(),
             echo_pending: self.echo_pending,
+            padding: self.padding,
             ..Default::default()
         };
         *copy.vt.screen_mut() = self.vt.screen().clone();
@@ -620,9 +686,21 @@ impl Terminal {
     fn prompt_line(&self) -> String {
         let s = self.vt.screen();
         let (r, c) = s.cursor_position();
-        s.rows(0, c.min(s.size().1))
+        let mut text = s
+            .rows(0, c.min(s.size().1))
             .nth(r.into())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // ConPTY can advance over empty cells instead of printing the final
+        // space. Those cells become spaces once the command is echoed.
+        let blanks = (0..c.min(s.size().1))
+            .rev()
+            .take_while(|&x| {
+                s.cell(r, x)
+                    .is_some_and(|v| !v.has_contents() && !v.is_wide_continuation())
+            })
+            .count();
+        text.extend(std::iter::repeat_n(' ', blanks));
+        text
     }
     pub fn clear(&mut self) {
         if self.busy || self.vt.screen().alternate_screen() {
@@ -633,12 +711,29 @@ impl Terminal {
     fn clear_display(&mut self) {
         self.clear_echo = None;
         let last = self.prompt_line();
+        self.restart_grid(&last);
+        self.clear_history();
+    }
+    fn restart_grid(&mut self, last: &str) {
         let modes = self.vt.screen().input_mode_formatted();
         let (r, c) = self.dimensions();
+        let row = self.vt.screen().cursor_position().0;
+        self.padding = if crate::prompt::Prompt::parse(last)
+            .is_some_and(|p| crate::prompt::windows_path(&p.path))
+        {
+            usize::from(row)
+        } else {
+            0
+        };
         self.vt = Parser::new_with_callbacks(r, c, 1500, Default::default());
         self.vt.process(&modes);
+        if self.padding != 0 {
+            self.vt
+                .process(format!("\x1b[{};1H", self.padding + 1).as_bytes());
+        }
         self.vt.process(last.as_bytes());
-        self.clear_history();
+        self.back.clear();
+        self.dirty = true;
     }
     // Some PTYs echo the command after the local clear, then only erase
     // scrollback or erase from the cursor down. Wait for the new prompt.
@@ -681,6 +776,7 @@ impl Terminal {
         self.dirty = true;
     }
     fn clear_history(&mut self) {
+        self.streaming = false;
         self.back.clear();
         // Do not strand an AI approval if the remote sends ED 3 asynchronously.
         let keep = if self.offer.is_some() { 2 } else { 0 };
@@ -701,17 +797,20 @@ impl Terminal {
                 body = prefix.trim_end().into();
             }
         } else {
-            self.record_prompt(&last, question);
+            self.record_prompt(&last, question, true);
+            while body.ends_with(' ') {
+                body.pop();
+            }
+            body.extend(std::iter::repeat_n(
+                ' ',
+                last.len() - last.trim_end_matches(' ').len(),
+            ));
             body.push_str(question)
         }
         if !body.is_empty() {
             self.parts.push_back(Part::Shell(body));
         }
-        let (r, c) = self.dimensions();
-        self.vt = Parser::new_with_callbacks(r, c, 1500, Default::default());
-        self.vt.process(last.as_bytes());
-        self.back.clear();
-        self.dirty = true;
+        self.restart_grid(&last);
         let mut bytes = 0;
         for part in self.parts.iter().rev() {
             bytes += part.source().len()
@@ -724,24 +823,47 @@ impl Terminal {
             }
         }
     }
+    pub fn append_answer(&mut self, q: &str, chunk: &str) {
+        if !self.streaming {
+            self.freeze(q);
+            self.parts.push_back(Part::Reply(String::new()));
+            self.streaming = true;
+        }
+        if let Some(Part::Reply(text)) = self.parts.back_mut() {
+            text.extend(
+                chunk
+                    .chars()
+                    .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')),
+            );
+        }
+    }
+    fn finish_reply(&mut self, q: &str, text: &str) {
+        if self.streaming
+            && let Some(Part::Reply(partial)) = self.parts.back_mut()
+        {
+            if text.starts_with("AI · ") {
+                partial.push_str("\n\n");
+            } else {
+                partial.clear();
+            }
+        }
+        self.append_answer(q, text);
+        self.streaming = false;
+    }
     pub fn answer(&mut self, q: &str, a: &str) {
-        self.freeze(q);
-        self.parts.push_back(Part::Reply(
-            a.chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-                .collect(),
-        ));
+        self.finish_reply(q, a);
         self.busy = false;
         self.focus = true;
     }
     pub fn propose(&mut self, q: &str, proposal: ai::Command, auto: bool, reply: ResultTx) {
-        self.freeze(q);
-        self.parts
-            .push_back(Part::Reply(if proposal.markdown.is_empty() {
-                "在当前终端执行以下命令。".into()
+        self.finish_reply(
+            q,
+            if proposal.markdown.is_empty() {
+                "在当前终端执行以下命令。"
             } else {
-                proposal.markdown
-            }));
+                &proposal.markdown
+            },
+        );
         self.parts.push_back(Part::Command(proposal.command, ""));
         self.offer = Some((auto, reply));
     }
@@ -771,9 +893,18 @@ impl Terminal {
         *status = "已发送至终端";
         let command = cmd.clone();
         self.submitted(&prompt, &command);
+        let mut capture = Parser::new(180.max(self.dimensions().0), self.dimensions().1, 0);
+        let (row, col) = self.vt.screen().cursor_position();
+        let windows_row = crate::prompt::Prompt::parse(&prompt)
+            .is_some_and(|p| crate::prompt::windows_path(&p.path))
+            .then_some(row);
+        if windows_row.is_some() {
+            capture.process(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        }
         self.running = Some(Run {
             prompt,
-            capture: Parser::new(180, self.dimensions().1, 0),
+            windows_row,
+            capture,
             reply,
             seen_line: false,
             done: false,
@@ -785,7 +916,12 @@ impl Terminal {
         if let Some(run) = &self.running {
             if run.done && run.last.elapsed() >= Duration::from_millis(250) {
                 let run = self.running.take().unwrap();
-                let text = run.capture.screen().contents();
+                let text = if run.windows_row.is_some() {
+                    windows_text(run.capture.screen(), 0)
+                } else {
+                    run.capture.screen().contents()
+                };
+                let text = text.trim_start_matches('\n');
                 let text = text
                     .trim_end()
                     .rsplit_once('\n')
@@ -797,6 +933,7 @@ impl Terminal {
         }
     }
     pub fn stop(&mut self) {
+        self.streaming = false;
         self.busy = false;
         if self.offer.take().is_some()
             && let Some(Part::Command(_, s)) = self.parts.back_mut()
@@ -865,7 +1002,7 @@ impl Terminal {
                 saw_newline: false,
             });
         } else {
-            self.echo_pending = self.record_prompt(prompt, command);
+            self.echo_pending = self.record_prompt(prompt, command, false);
         }
         if !command.trim().is_empty() {
             self.decoration.start();
@@ -873,8 +1010,8 @@ impl Terminal {
         }
         self.pending = true;
     }
-    fn record_prompt(&mut self, prefix: &str, command: &str) -> bool {
-        let Some(shell) = self.styled_prompt() else {
+    fn record_prompt(&mut self, prefix: &str, command: &str, question: bool) -> bool {
+        let Some(shell) = crate::prompt::Prompt::parse(prefix) else {
             return false;
         };
         if command.len() > 8192 {
@@ -885,6 +1022,7 @@ impl Terminal {
         }
         let col = self.vt.screen().cursor_position().1;
         self.echoes.push_back(Echo {
+            question,
             text: format!("{prefix}{command}"),
             prefix: prefix.len(),
             col,
@@ -967,7 +1105,7 @@ impl Terminal {
             let cmd = &echo.text[echo.prefix..];
             if !cmd.is_empty() {
                 text.add(
-                    Label::new(self.commands.job(cmd, self.size))
+                    Label::new(self.commands.input_job(cmd, self.size, echo.question))
                         .wrap()
                         .selectable(true),
                 );
@@ -998,6 +1136,15 @@ impl Terminal {
         let mut top = bounds.top();
         let mut bottom = top;
         for (y, row) in s.rows(0, cols).enumerate() {
+            if y < self.hidden_rows && !s.alternate_screen() {
+                layout.push(GridRow {
+                    top,
+                    start: pos2(bounds.left(), top),
+                    col: cols,
+                    prefix: 0,
+                });
+                continue;
+            }
             let current = y == cursor as usize;
             let mut start = pos2(bounds.left(), top);
             let mut col = 0;
@@ -1451,7 +1598,11 @@ impl Terminal {
             state.store(ui.ctx(), id);
         }
         let mut layout = |ui: &Ui, t: &dyn TextBuffer, _: f32| {
-            let job = self.commands.job(t.as_str(), self.size);
+            let job = self.commands.input_job(
+                t.as_str(),
+                self.size,
+                self.picking || !self.refs.is_empty(),
+            );
             ui.fonts_mut(|f| f.layout_job(job))
         };
         let out = TextEdit::singleline(&mut self.line)
@@ -2119,6 +2270,99 @@ fn erase_saved_lines_respects_alternate_screen_and_ssh_chunk_boundaries() {
     t.output(b"J after\r\ndev@box:~$ ");
     assert_eq!(t.context(16384).trim_end(), "visible after\ndev@box:~$");
     assert!(t.parts.is_empty() && t.back.is_empty() && !t.pending);
+}
+
+#[test]
+fn powershell_padded_history_keeps_the_prompt_on_its_own_row() {
+    let mut t = Terminal::default();
+    t.set_dimensions(10, 32);
+    t.output(b"PS C:\\work> ");
+    t.line = "pwd".into();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    t.execute(&tx);
+    t.output(
+        format!(
+            "{:<32}{:<32}{:<32}PS C:\\work> ",
+            r"PS C:\work> pwd", "Path", "----"
+        )
+        .replacen(r"PS C:\work> ", "", 1)
+        .as_bytes(),
+    );
+    t.answer("question", "answer");
+    assert!(
+        t.context(4096).contains("PS C:\\work> pwd\nPath\n----\n"),
+        "{:?}",
+        t.context(4096)
+    );
+}
+
+#[test]
+fn powershell_redraw_after_inline_answer_preserves_commands_and_theme() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut t = Terminal::default();
+    t.options.style = crate::prompt::Style::Minimal;
+    t.output(b"PS C:\\work>\x1b[1C");
+    t.line = "pwd".into();
+    t.execute(&tx);
+    assert!(matches!(rx.try_recv(),Ok(Request::Data(b)) if b==b"pwd\r"));
+    t.output(b"\x1b[93mpwd\x1b[m\r\nPath\r\n----\r\nC:\\work\r\n\r\nPS C:\\work> ");
+    assert_eq!(t.echoes.front().unwrap().text, r"PS C:\work> pwd");
+    let (reply, _result) = tokio::sync::oneshot::channel();
+    t.busy = true;
+    t.append_answer("检查目录", "检查");
+    t.propose(
+        "检查目录",
+        ai::Command {
+            command: "Get-Location".into(),
+            markdown: "检查目录信息".into(),
+        },
+        false,
+        reply,
+    );
+    assert_eq!(t.vt.screen().cursor_position(), (5, 12));
+    t.decide(&tx, true);
+    assert!(matches!(rx.try_recv(),Ok(Request::Data(b)) if b==b"Get-Location\r"));
+    assert!(rx.try_recv().is_err());
+    // Simulate a PSReadLine history prediction, followed by an absolute redraw.
+    t.output(b"\x1b[?25lG\x1b[90mit pull");
+    t.output(b"\x1b[6;13H\x1b[93mGet-Location\x1b[m\x1b[K\r\nC:\\work\r\nPS C:\\work> \x1b[?25h");
+    let text = t.context(8192);
+    assert!(
+        !text.contains("Git pull") && !text.contains("\n\n\n"),
+        "{text:?}"
+    );
+    assert!(text.contains(r"PS C:\work> Get-Location"), "{text:?}");
+    assert!(
+        !t.running
+            .as_ref()
+            .unwrap()
+            .capture
+            .screen()
+            .contents()
+            .contains("Git pull")
+    );
+    assert_eq!(t.echoes.back().unwrap().text, r"PS C:\work> Get-Location");
+    t.stop();
+    let ctx = Context::default();
+    let mut out = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 780.))),
+            ..Default::default()
+        },
+        |ui| {
+            t.show(ui, &tx, true);
+        },
+    );
+    let paths = out
+        .shapes
+        .iter()
+        .filter(|shape| matches!(&shape.shape,Shape::Text(t) if t.galley.job.text == r"C:\work"))
+        .count();
+    out.textures_delta.clear();
+    assert_eq!(
+        paths, 4,
+        "pwd, question, proposed command and live prompt must all use the theme"
+    );
 }
 
 #[test]
