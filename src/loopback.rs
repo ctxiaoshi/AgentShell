@@ -634,7 +634,18 @@ async fn sftp_transfer_reports_bytes_and_persists_complete_download() -> Result<
     tokio::spawn(async move {
         russh_sftp::server::run(b, Files::default()).await;
     });
-    let session = russh_sftp::client::SftpSession::new(a).await?;
+    // Require a server round trip between chunks so a fast loopback transfer
+    // cannot coalesce all intermediate watch updates into the final value.
+    let session = russh_sftp::client::SftpSession::new_with_config(
+        a,
+        russh_sftp::client::Config {
+            max_packet_len: 32 * 1024,
+            max_concurrent_reads: 1,
+            max_concurrent_writes: 1,
+            ..Default::default()
+        },
+    )
+    .await?;
     let (events, mut rx) = tokio::sync::mpsc::channel(1);
     for (upload, job) in [
         (true, Job::Upload("/demo/target".into(), vec![src])),
@@ -660,7 +671,7 @@ async fn sftp_transfer_reports_bytes_and_persists_complete_download() -> Result<
             assert_eq!(progress.borrow().total, Some(payload.len() as u64));
             assert_eq!(progress.borrow().bytes, payload.len() as u64);
         };
-        let (result, ()) = tokio::join!(files::run(Some(&session), job, &events), observe);
+        let ((), result) = tokio::join!(biased; observe, files::run(Some(&session), job, &events));
         assert!(matches!(result?, Change::Done(_)));
     }
     assert_eq!(std::fs::read(dest)?, payload);
